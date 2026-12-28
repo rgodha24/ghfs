@@ -98,7 +98,9 @@ def cold_start(binary, root, origin):
 
             results = [pool.submit(open_cache) for _ in range(8)]
             for result in results:
-                assert result.result()["limit_bytes"] == 50 * 1024**3
+                info = result.result()
+                assert info["limit_bytes"] == 50 * 1024**3
+                assert Path(info["directory"]) == root / f"cold-{index}" / "v4"
             assert client.check_db()["entries"] == 0
 
     # Only the user-selected parent may contain symlinks.
@@ -626,19 +628,20 @@ if __name__ == "__main__":
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--scale", type=int, default=12000)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as root, Fixture() as origin:
-        client = Client(args.binary.resolve(), Path(root) / "cache", origin)
-        cold_start(client.binary, Path(root), origin)
+    with tempfile.TemporaryDirectory() as temp, Fixture() as origin:
+        root = Path(temp).resolve(strict=True)
+        client = Client(args.binary.resolve(), root / "cache", origin)
+        cold_start(client.binary, root, origin)
         commands(client, origin)
         traversal(client, origin)
         listing(client, origin)
         truncation(client, origin)
         recover_sizes(client, origin)
-        paused_sizes(client.binary, Path(root), origin)
-        stale_sizes(client.binary, Path(root), origin)
+        paused_sizes(client.binary, root, origin)
+        stale_sizes(client.binary, root, origin)
         shared_lengths(client, origin)
         quota(client, origin)
         if args.scale:
             scale(client, origin, args.scale)
-        prune(client.binary, Path(root), origin)
+        prune(client.binary, root, origin)
         policy(client, origin)

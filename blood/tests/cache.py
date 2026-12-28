@@ -178,6 +178,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 
 class Probe:
     def __init__(self, work):
+        # This probe calls cache_open directly. Match init_cache's resolution
+        # of the parent before SQLite checks the path with SQLITE_OPEN_NOFOLLOW.
+        work = work.resolve(strict=True)
         (work / "native").mkdir()
         for name in (
             "cache.blood", "config.blood", "model.blood", "ref_index.blood",
