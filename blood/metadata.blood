@@ -1,0 +1,118 @@
+/// One bounded recursive Trees response can cover a whole scan. Split it into
+/// independently evictable Git tree pages. A large repository can fall back
+/// to smaller subtrees, and a directory listing never fetches file bytes.
+namespace bloodfs
+
+priv struct Folder {
+    oid: str
+    children: Vec<Entry> = []
+}
+
+priv struct PageSet {
+    keys: Vec<str> = []
+    pages: Vec<Vec<u8>> = []
+}
+
+// The API doesn't promise that a parent precedes its children. Index paths
+// first, then distribute the entries in one pass without copying child lists.
+priv fn unpack_tree(move tree: Tree) -> Vec<Folder> fails { Fault } {
+    let count = tree.entries.count { e => e.mode == DIR_MODE }
+    let folders: Vec<Folder> = Vec.with_capacity(count + 1)
+    folders.push(Folder { oid: move tree.sha })
+    let paths = Map.with_capacity<str, u64>(count)
+    for e in tree.entries {
+        if e.mode != DIR_MODE { continue }
+        // A duplicate replaces an earlier map slot instead of appending.
+        if paths.put(e.name.clone(), folders.len()) != folders.len() - 1 { fail bad_page() }
+        folders.push(Folder { oid: e.oid.clone() })
+    }
+    for child in move tree.entries {
+        let index: u64 = 0
+        if std.bytes.rfind_byte(child.name, '/') is .Some(slash) {
+            index = paths.lookup_str(child.name[0..slash]) ?? fail bad_page()
+            child.name = child.name[slash+1..child.name.len()].clone()
+        }
+        folders[index].children.push(move child)
+    }
+    folders
+}
+
+priv fn pack_trees(repo: str, move tree: Tree) -> PageSet fails { Fault } {
+    let folders = unpack_tree(move tree)?
+    let pages = PageSet { keys: Vec.with_capacity(folders.len()), pages: Vec.with_capacity(folders.len()) }
+    let seen = Map.with_capacity<str, u64>(folders.len())
+    for folder in move folders {
+        let page = directory(move folder.children)?
+        if seen.lookup(folder.oid) is .Some(index) {
+            // Reused Git tree IDs must describe identical directories.
+            if !std.bytes.eq(pages.pages[index], page.data) { fail bad_page() }
+            continue
+        }
+        pages.keys.push(page_key(repo, folder.oid))
+        seen.insert(move folder.oid, pages.pages.len())
+        pages.pages.push(move page.data)
+    }
+    pages
+}
+
+priv fn save_trees(move trees: PageSet, wanted: str, preserve: bool = false) -> Directory needs { Storage } fails { Fault } {
+    // Validate before publishing any pages. Save the requested directory
+    // last so a tight quota evicts speculative siblings before it. The cache
+    // borrows these vectors and already bounds each individual transaction.
+    let index = trees.keys.index_of(wanted) ?? fail bad_page()
+    let last = trees.keys.len() - 1
+    trees.keys.swap(index, last)
+    trees.pages.swap(index, last)
+    // A Git tree has no lengths. Keep any sized pages published by REST.
+    cache_batch(trees.keys, trees.pages, if preserve { trees.keys.len() } else { 0 })?
+    Directory { data: trees.pages.pop() ?? fail bad_page() }
+}
+
+test "recursive metadata handles unsorted children, duplicate Git trees and empty directories" {
+    let base = "0000000000000000000000000000000000000001"
+    let dir = "0000000000000000000000000000000000000002"
+    let file = "0000000000000000000000000000000000000003"
+    let entries: Vec<Entry> = [
+        Entry { name: "b/test", oid: file.clone(), size: 6, mode: 0o100400 },
+        Entry { name: "a", oid: dir.clone(), size: 0, mode: DIR_MODE },
+        Entry { name: "a/test", oid: file.clone(), size: 6, mode: 0o100400 },
+        Entry { name: "b", oid: dir.clone(), size: 0, mode: DIR_MODE },
+        Entry { name: "empty", oid: "0000000000000000000000000000000000000004", size: 0, mode: DIR_MODE },
+    ]
+    let pages = pack_trees("o/r", Tree { sha: base.clone(), entries: entries.clone() })?
+    assert pages.keys.len() == 3 && pages.keys[1] == page_key("o/r", dir)
+    let child = Directory { data: pages.pages[1].clone() }
+    assert child.item(0)?.oid == file
+    let empty = Directory { data: pages.pages[2].clone() }
+    assert empty.entry_count()? == 0
+    // A missing parent or a duplicate with a different set of children is invalid.
+    assert (try pack_trees("o/r", Tree { sha: base.clone(), entries: entries.slice(0,1) })).is_err()
+    assert (try pack_trees("o/r", Tree { sha: base.clone(), entries: entries.slice(1,4) })).is_err()
+    entries.push(entries[4].clone())
+    assert (try pack_trees("o/r", Tree { sha: move base, entries: move entries })).is_err()
+}
+
+test "GitHub tree rows reject invalid JSON, duplicate fields and unrepresentable sizes" {
+    let input = """
+    {"url":{"also":[1,2]}, "tree": [
+        {"type":"blob", "path":"λ{", "mode":"100644", "size":9223372036854775807,
+         "sha":"0000000000000000000000000000000000000001", "extra":"{}"}
+    ], "truncated":false, "sha":"0000000000000000000000000000000000000002"}
+    """
+    let tree = parse_tree(input)?
+    assert tree.entries.len() == 1 && tree.entries[0].name == "λ{"
+    assert tree.entries[0].size == std.i64.MAX.to_u64()
+    assert (try parse_tree(input.replace("9223372036854775807", "9223372036854775808"))).is_err()
+    assert (try parse_tree(input.replace("9223372036854775807", "18446744073709551615"))).is_err()
+    assert (try parse_tree(input.replace("false", "false, \"truncated\":false"))).is_err()
+    assert (try parse_tree(input.replace("false", "false, \"tree\":[]"))).is_err()
+    assert (try parse_tree(input.replace("\"extra\"", "\"path\""))).is_err()
+    assert (try parse_tree(input.replace("], \"truncated\"", ",], \"truncated\""))).is_err()
+    assert (try parse_tree(input.replace("truncated", "unused"))).is_err()
+    assert (try parse_tree(input.replace("tree", "unused"))).is_err()
+    assert (try parse_tree("$input{}")).is_err()
+    let empty = """
+    {"tree":[ ], "truncated":false, "sha":"0000000000000000000000000000000000000001"}
+    """
+    assert parse_tree(empty)?.entries.is_empty()
+}

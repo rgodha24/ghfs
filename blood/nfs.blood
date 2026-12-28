@@ -1,0 +1,402 @@
+/// Read-only MOUNTv3 and NFSv3 over ONC RPC (RFC 1813 and RFC 5531).
+/// The native listener hands us one complete, bounded TCP record per call.
+namespace bloodfs
+
+priv const NFS_PROGRAM: u32 = 100003
+priv const MOUNT_PROGRAM: u32 = 100005
+priv const NFS_MAX: u32 = 1_048_576
+
+@derive(Copy)
+priv struct BadRpc {}
+
+@derive(Copy)
+priv struct NfsCall {
+    xid: u32
+    op: u32
+    owner: u32
+    group: u32
+    now: u32
+}
+
+priv fn xdr_word(mut r: std.bytes.Reader) -> u32 fails { BadRpc } {
+    let .Some(n) = r.u32_be() else { fail BadRpc {} }
+    n
+}
+
+priv fn xdr_long(mut r: std.bytes.Reader) -> u64 fails { BadRpc } {
+    let .Some(n) = r.u64_be() else { fail BadRpc {} }
+    n
+}
+
+priv fn xdr_pad(n: u64) -> u64 { (4 - n % 4) % 4 }
+
+priv fn xdr_read(mut r: std.bytes.Reader, limit: u64) -> Vec<u8> fails { BadRpc } {
+    let n = xdr_word(mut r)?.to_u64()
+    if n > limit { fail BadRpc {} }
+    let .Some(data) = r.take(n + xdr_pad(n)) else { fail BadRpc {} }
+    std.slice.to_vec(data[0..n])
+}
+
+priv fn xdr_write(mut w: std.bytes.Bytes, bytes: [u8]) {
+    w.push_u32_be(bytes.len.to_u32())
+    w.push_bytes(bytes)
+    for _ in 0..xdr_pad(bytes.len) { w.push_byte(0) }
+}
+
+priv fn rpc_accepted(xid: u32, status: u32) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.with_capacity(256)
+    w.push_u32_be(xid)
+    w.push_u32_be(1) // REPLY
+    w.push_u32_be(0) // MSG_ACCEPTED
+    w.push_u64_be(0) // AUTH_NONE verifier
+    w.push_u32_be(status)
+    w
+}
+
+priv fn rpc_denied(xid: u32, auth: bool) -> std.bytes.Bytes {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(xid)
+    w.push_u32_be(1)
+    w.push_u32_be(1) // MSG_DENIED
+    if auth {
+        w.push_u32_be(1) // AUTH_ERROR
+        w.push_u32_be(5) // AUTH_TOOWEAK
+    } else {
+        w.push_u32_be(0) // RPC_MISMATCH
+        w.push_u32_be(2)
+        w.push_u32_be(2)
+    }
+    w
+}
+
+// AUTH_UNIX identifies the process going through the mount. A process
+// connecting directly to the localhost socket can forge these credentials.
+priv fn rpc_unix(cred: [u8], owner: u32) -> bool fails { BadRpc } {
+    let r = std.bytes.Reader.new(cred)
+    let _ = xdr_word(mut r)?
+    let _ = xdr_read(mut r, 255)?
+    let uid = xdr_word(mut r)?
+    let _ = xdr_word(mut r)?
+    let groups = xdr_word(mut r)?.to_u64()
+    groups * 4 == r.remaining() && (uid == owner || uid == 0)
+}
+
+priv fn rpc_mount(call: NfsCall, mut r: std.bytes.Reader) -> std.bytes.Bytes fails { BadRpc } {
+    let w = rpc_accepted(call.xid, 0)
+    match call.op {
+        0 | 3 | 4 => (),
+        1 => {
+            let _ = xdr_read(mut r, 1024)?
+            w.push_u32_be(0)
+            xdr_write(mut w, [1, '/'])
+            w.push_u32_be(1)
+            w.push_u32_be(1) // AUTH_UNIX
+        },
+        2 => w.push_u32_be(0),
+        5 => {
+            w.push_u32_be(1)
+            xdr_write(mut w, "/")
+            w.push_u64_be(0)
+        },
+        _ => return rpc_accepted(call.xid, 3),
+    }
+    w
+}
+
+priv fn nfs_status(code: i32) -> u32 {
+    match code {
+        1 | 2 | 5 | 13 | 17 | 20 | 21 | 22 | 30 | 63 | 70 | 10001 | 10003 | 10005 => code.to_u32(),
+        _ => 5,
+    }
+}
+
+priv fn nfs_attr(mut w: std.bytes.Bytes, call: NfsCall, node: Node, id: u64) {
+    let dir = node.mode == DIR_MODE
+    w.push_u32_be(if dir { 2 } else if node.mode == LINK_MODE { 5 } else { 1 })
+    w.push_u32_be(node.mode & 0o7777)
+    w.push_u32_be(if dir { 2 } else { 1 })
+    w.push_u32_be(call.owner)
+    w.push_u32_be(call.group)
+    w.push_u64_be(node.size)
+    w.push_u64_be(node.size)
+    w.push_u64_be(0)
+    w.push_u64_be(0x67686673)
+    w.push_u64_be(id)
+    // A directory can move to another commit. Periodically invalidate cached
+    // name lookups while file contents remain immutable under the same handle.
+    let stamp = if dir { call.now / 5 * 5 } else { node.modified.to_u32() }
+    for _ in 0..3 {
+        w.push_u32_be(stamp)
+        w.push_u32_be(0)
+    }
+}
+
+priv fn nfs_post(mut w: std.bytes.Bytes, call: NfsCall, node: Node, id: u64) {
+    w.push_u32_be(1)
+    nfs_attr(mut w, call, node, id)
+}
+
+priv fn nfs_lookup(mut w: std.bytes.Bytes, call: NfsCall, dir: NfsObject, id: u64, raw: [u8])
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault } {
+    if dir.node.mode != DIR_MODE { fail Fault { code: 20, message: "not a directory" } }
+    if raw.len > 255 { fail Fault { code: 63, message: "name too long" } }
+    if std.bytes.count_byte(raw, 0) != 0 { fail missing() }
+    let name = file_name_from_bytes(raw)
+    let dot = name == "." || name == ".."
+    if !dot && !valid_file_name(name) { fail missing() }
+    if dir.path == "/" && ignore_file(name) {
+        let step: i32 = if name == ".rgignore" { 1 } else if name == ".ignore" { 2 } else { 3 }
+        let _ = Runtime.probe_step(step, "")
+    }
+    let path = nfs_child_path(dir.path, name)
+    let node = if dot {
+        nfs_check_directory(address(dir.path)?)?
+        nfs_directory()
+    } else { vfs_stat(path)? }
+    let child = if node.mode == DIR_MODE {
+        nfs_dir_handle(path, true)?
+    } else {
+        let prefix = std.path.parent(nfs_snapshot(node)) ?? ""
+        let fh = nfs_file_handle(prefix, name, node)?
+        if fh[0] != 5 { nfs_record(fh[1..17], prefix)? }
+        nfs_remember(fh, node)
+        fh
+    }
+    xdr_write(mut w, child)
+    nfs_post(mut w, call, node, nfs_fileid(child))
+    nfs_post(mut w, call, dir.node, id)
+}
+
+priv fn nfs_access(node: Node) -> u32 {
+    if node.mode == DIR_MODE { 0x23 }
+    else if (node.mode & 0o100) != 0 { 0x21 }
+    else { 1 }
+}
+
+priv fn nfs_read(mut w: std.bytes.Bytes, call: NfsCall, obj: NfsObject, id: u64, mut r: std.bytes.Reader)
+    needs { Storage, Http, Runtime } fails { Fault, BadRpc } {
+    let link = call.op == 5
+    let offset = if link { 0 } else { xdr_long(mut r)? }
+    let count = if link { NFS_MAX } else { std.num.min(xdr_word(mut r)?, NFS_MAX) }
+    if obj.node.mode == DIR_MODE { fail Fault { code: 21, message: "is a directory" } }
+    if (obj.node.mode == LINK_MODE) != link { fail Fault { code: 22, message: "wrong file type" } }
+    let remaining = if offset >= obj.node.size { 0 } else { obj.node.size - offset }
+    let length = std.num.min(count.to_u64(), remaining)
+    nfs_post(mut w, call, obj.node, id)
+    if link {
+        xdr_write(mut w, vfs_readlink(obj.node, NFS_MAX.to_u64())?)
+        return
+    }
+    w.push_u32_be(length.to_u32())
+    w.push_u32_be(if length == remaining { 1 } else { 0 })
+    w.push_u32_be(length.to_u32())
+    let start = w.len()
+    w.resize(start + length + xdr_pad(length), 0)
+    let written = vfs_read_into(obj.node, offset, mut w.slice_mut(start, start + length))?
+    if written != length { fail bad_page() }
+}
+
+priv fn nfs_child_path(parent: str, name: str) -> str {
+    if name == "." { parent.clone() }
+    else if name == ".." { std.path.parent(parent) ?? "/" }
+    else { nfs_join(parent, name) }
+}
+
+priv fn nfs_child(root: Node, name: str, move oid: str, mode: u32, size: u64, ordinal: u64) -> Node {
+    let path = if root.path.is_empty() { name.clone() } else { "${root.path}/$name" }
+    Node { mode, size, oid, repo: root.repo.clone(), commit: root.commit.clone(), path,
+        parent: root.oid.clone(), modified: root.modified, ordinal }
+}
+
+priv fn nfs_readdir(mut w: std.bytes.Bytes, call: NfsCall, dir: NfsObject, id: u64, mut r: std.bytes.Reader)
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault, BadRpc } {
+    let plus = call.op == 17
+    let cookie = xdr_long(mut r)?
+    let verifier = xdr_long(mut r)?
+    let dircount = if plus { xdr_word(mut r)?.to_u64() } else { std.u64.MAX }
+    let count = std.num.min(xdr_word(mut r)?, NFS_MAX).to_u64()
+    if dir.node.mode != DIR_MODE { fail Fault { code: 20, message: "not a directory" } }
+    // Real directories have an offset index. Only decode the requested page.
+    let (root, page, names) = match move vfs_page(dir.path)? {
+        .Some((node, listing)) => (move node, move listing, NfsNames {}),
+        .None => (nfs_directory(), Directory { data: [] }, nfs_names(dir.path, cookie, count, plus)?),
+    }
+    let real = !root.commit.is_empty()
+    let prefix = if real { nfs_snapshot(root) } else { dir.path.clone() }
+    let total = 2 + if real { page.entry_count()? } else { names.count }
+    let stamp = if real { std.hash.xxh64(prefix, total) } else { names.stamp }
+    if cookie > total || (cookie != 0 && verifier != 0 && verifier != stamp) {
+        fail Fault { code: 10003, message: "directory changed" }
+    }
+    nfs_post(mut w, call, dir.node, id)
+    w.push_u64_be(stamp)
+    let used: u64 = 0
+    let pos = cookie
+    let saved_prefix = false
+    while pos < total {
+        let entry = if pos < 2 {
+            Entry { name: if pos == 0 { "." } else { ".." }, mode: DIR_MODE, size: 0, oid: "" }
+        } else if real { page.item(pos - 2)? }
+        else { virtual_dir(names.values[pos - 2 - names.first].clone()) }
+        let name = move entry.name
+        let node = if entry.mode == DIR_MODE { nfs_directory() } else {
+            nfs_child(root, name, move entry.oid, entry.mode, entry.size, pos - 2)
+        }
+        let fh = if node.mode == DIR_MODE {
+            nfs_dir_handle(nfs_child_path(dir.path, name), false)?
+        } else {
+            nfs_file_handle(prefix, name, node)?
+        }
+        // post_op_fh3 is optional. Skip long directory handles to keep
+        // enumeration from creating a disk record for every subdirectory.
+        // Plain Git trees have names and modes but no blob lengths.
+        // A listed ref may point at a tree or blob instead of a commit.
+        // READDIRPLUS permits both fields to be absent until LOOKUP.
+        let unresolved = node.size == UNKNOWN_SIZE || (names.refs && pos >= 2)
+        let send_handle = fh[0] != 2 && !unresolved
+        let length = if name.starts_with("\0") { (name.len() - 1) / 2 } else { name.len() }
+        let base = 24 + length + xdr_pad(length)
+        let extra = if !plus { 0 } else if unresolved { 8 } else if !send_handle { 92 } else { 96 + fh.len() + xdr_pad(fh.len()) }
+        // maxcount excludes the 24-byte RPC header. Reserve the list terminator and eof.
+        if used + base > dircount || w.len() - 24 + base + extra + 8 > count { break }
+        used += base
+        let fileid = nfs_fileid(fh)
+        w.push_u32_be(1)
+        w.push_u64_be(fileid)
+        if name.starts_with("\0") { xdr_write(mut w, binary_name(name)) }
+        else { xdr_write(mut w, name) }
+        pos += 1
+        w.push_u64_be(pos)
+        if plus {
+            if unresolved {
+                w.push_u32_be(0)
+                w.push_u32_be(0)
+                continue
+            }
+            if node.mode != DIR_MODE {
+                if fh[0] != 5 && !saved_prefix {
+                    nfs_record(fh[1..17], prefix)?
+                    saved_prefix = true
+                }
+                nfs_remember(fh, node)
+            }
+            nfs_post(mut w, call, node, fileid)
+            w.push_u32_be(if send_handle { 1 } else { 0 })
+            if send_handle { xdr_write(mut w, fh) }
+        }
+    }
+    if pos == cookie && pos != total {
+        fail Fault { code: 10005, message: "directory page too small" }
+    }
+    if pos < total && !real { nfs_save_names(names, std.num.max(2, pos) - 2) }
+    w.push_u32_be(0)
+    w.push_u32_be(if pos == total { 1 } else { 0 })
+}
+
+priv fn rpc_nfs(call: NfsCall, mut r: std.bytes.Reader) -> std.bytes.Bytes
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault, BadRpc } {
+    let w = rpc_accepted(call.xid, 0)
+    if call.op == 0 { return w }
+    if call.op > 21 { return rpc_accepted(call.xid, 3) }
+    if call.op == 2 || (call.op >= 7 && call.op <= 15) || call.op == 21 {
+        w.push_u32_be(30) // ROFS
+        if call.op == 15 { w.push_u32_be(0) } // LINK's post_op_attr
+        if call.op == 14 { w.push_u64_be(0) } // RENAME's second wcc_data
+        w.push_u64_be(0)
+        return w
+    }
+    let fh = xdr_read(mut r, 64)?
+    // Ordinary child lookups and directory listings already walk the path.
+    let obj = nfs_resolve(fh, call.op == 1 || call.op == 4)?
+    let id = nfs_fileid(fh)
+    w.push_u32_be(0)
+    match call.op {
+        1 => nfs_attr(mut w, call, obj.node, id),
+        3 => nfs_lookup(mut w, call, obj, id, xdr_read(mut r, 1024)?)?,
+        4 => {
+            nfs_post(mut w, call, obj.node, id)
+            w.push_u32_be(xdr_word(mut r)? & nfs_access(obj.node))
+        },
+        5 | 6 => nfs_read(mut w, call, obj, id, mut r)?,
+        16 | 17 => nfs_readdir(mut w, call, obj, id, mut r)?,
+        18 => {
+            let stats = cache_stats()?
+            let free = if stats.limit >= stats.used { stats.limit - stats.used } else { 0 }
+            w.push_u32_be(0)
+            w.push_u64_be(stats.limit)
+            w.push_u64_be(free)
+            w.push_u64_be(free)
+            for _ in 0..3 { w.push_u64_be(0) }
+            w.push_u32_be(0)
+        },
+        19 => {
+            w.push_u32_be(0)
+            for _ in 0..2 {
+                w.push_u32_be(NFS_MAX)
+                w.push_u32_be(NFS_MAX)
+                w.push_u32_be(4096)
+            }
+            w.push_u32_be(65536)
+            w.push_u64_be(std.u64.MAX)
+            w.push_u32_be(1)
+            w.push_u32_be(0)
+            w.push_u32_be(10) // SYMLINK + HOMOGENEOUS
+        },
+        20 => {
+            w.push_u32_be(0)
+            w.push_u32_be(1)
+            w.push_u32_be(255)
+            w.push_u32_be(1)
+            w.push_u32_be(1)
+            w.push_u32_be(0)
+            w.push_u32_be(1)
+        },
+        _ => return rpc_accepted(call.xid, 3),
+    }
+    w
+}
+
+priv fn rpc_dispatch(data: [u8], owner: u32, group: u32, now: u32) -> std.bytes.Bytes
+    needs { Storage, Http, Runtime, NfsMemory } fails { BadRpc } {
+    let r = std.bytes.Reader.new(data)
+    let xid = xdr_word(mut r)?
+    if xdr_word(mut r)? != 0 { return std.bytes.Bytes.new() }
+    if xdr_word(mut r)? != 2 { return rpc_denied(xid, false) }
+    let program = xdr_word(mut r)?
+    let version = xdr_word(mut r)?
+    let op = xdr_word(mut r)?
+    let flavor = xdr_word(mut r)?
+    let cred = xdr_read(mut r, 400)?
+    let _ = xdr_word(mut r)?
+    let _ = xdr_read(mut r, 400)?
+    if program != NFS_PROGRAM && program != MOUNT_PROGRAM { return rpc_accepted(xid, 1) }
+    if version != 3 {
+        let w = rpc_accepted(xid, 2)
+        w.push_u32_be(3)
+        w.push_u32_be(3)
+        return w
+    }
+    let call = NfsCall { xid, op, owner, group, now }
+    if program == MOUNT_PROGRAM { return rpc_mount(call, mut r)? }
+    if op != 0 && (flavor != 1 || !(rpc_unix(cred, owner) ?? false)) {
+        return rpc_denied(xid, true)
+    }
+    try { rpc_nfs(call, mut r)? } catch {
+        Fault { code, .. } => {
+            let w = rpc_accepted(xid, 0)
+            w.push_u32_be(nfs_status(code))
+            if op != 1 { w.push_u32_be(0) }
+            w
+        },
+        BadRpc {} => fail BadRpc {},
+    }
+}
+
+@export("ghfs_rpc")
+pub fn rpc(data: [u8], mut out: [u8], owner: u32, group: u32, now: u32) -> u64
+    needs { Storage, Http, Runtime, NfsMemory } {
+    if data.len < 4 { return 0 }
+    let response = rpc_dispatch(data, owner, group, now) ?? rpc_accepted(std.bytes.load_u32_be(data, 0), 4)
+    if response.len() > out.len { return 0 }
+    std.slice.copy_bytes(mut out, response)
+}

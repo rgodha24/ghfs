@@ -1,0 +1,41 @@
+namespace bloodfs
+
+// A Git tree carries object IDs and modes but no blob lengths. This internal
+// marker is replaced at file lookup, never published as an attribute.
+priv const UNKNOWN_SIZE: u64 = std.u64.MAX
+
+/// Failures carry positive host errno values up to the filesystem boundary.
+pub struct Fault {
+    pub code: i32
+    pub message: str
+    pub retry_at: u64 = 0
+    pub rest_reserved: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    pub name: str
+    pub mode: u32
+    pub size: u64
+    pub oid: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Tree {
+    pub sha: str
+    pub entries: Vec<Entry>
+}
+
+/// A file handle binds reads to an immutable snapshot, even when its ref changes.
+@derive(Eq, Show, std.Json)
+pub struct Node {
+    pub mode: u32
+    pub size: u64
+    pub modified: u64 = 0
+    pub repo: str = ""
+    pub commit: str = ""
+    pub path: str = ""
+    pub oid: str = ""
+    pub parent: str = ""
+    pub ordinal: u64 = std.u64.MAX
+}

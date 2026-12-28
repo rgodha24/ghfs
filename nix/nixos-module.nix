@@ -1,10 +1,37 @@
-{ config, lib, pkgs, ... }:
-
-let
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}: let
   cfg = config.services.ghfs;
+  variables =
+    lib.optionalAttrs (cfg.mountPoint != null) {GHFS_MOUNT_POINT = cfg.mountPoint;}
+    // lib.optionalAttrs (cfg.cacheDir != null) {GHFS_CACHE_DIR = cfg.cacheDir;}
+    // lib.optionalAttrs cfg.noRest {GHFS_NO_REST = "1";};
 in {
   options.services.ghfs = {
     enable = lib.mkEnableOption "ghfs system daemon";
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      default = "root";
+      description = "Owner of the private mount and cache. This user must be able to mount on the target.";
+    };
+
+    mountPoint = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Mount directory. Leave unset to use the platform default.";
+    };
+
+    cacheDir = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Private cache parent shared with the user's ghfs commands.";
+    };
+
+    noRest = lib.mkEnableOption "Git metadata without any GitHub REST requests for the mount";
 
     package = lib.mkOption {
       type = lib.types.package;
@@ -19,14 +46,20 @@ in {
       after = ["network-online.target"];
       wants = ["network-online.target"];
 
+      # systemd expands percent specifiers even inside a quoted Environment=.
+      environment =
+        lib.mapAttrs (_: lib.replaceStrings ["%"] ["%%"]) (variables
+          // {
+            HOME = config.users.users.${cfg.user}.home;
+          })
+        // {
+          PATH = lib.mkForce "/run/wrappers/bin:${lib.makeBinPath [cfg.package pkgs.fuse3]}:/usr/bin:/bin:/usr/sbin:/sbin";
+        };
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/ghfs daemon";
+        User = cfg.user;
+        ExecStart = "${cfg.package}/bin/ghfs mount";
         Restart = "on-failure";
         RestartSec = 5;
-        Environment = [
-          "RUST_LOG=info"
-          "PATH=/run/wrappers/bin:${lib.makeBinPath [ cfg.package pkgs.gh pkgs.fuse3 ]}:/usr/bin:/bin:/usr/sbin:/sbin"
-        ];
       };
     };
 

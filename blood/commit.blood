@@ -1,0 +1,135 @@
+/// Resolve an explicit Git ID with one treeless, depth-one Git v2 fetch.
+/// Filtering excludes history and file data for a valid commit or tag.
+namespace bloodfs
+
+priv const COMMIT_WIRE: u64 = 2 * PACK_BYTES
+priv const TAG_WINDOW: u64 = 16
+
+priv fn commit_pack(wire: [u8], wanted: str, limit: u64 = COMMIT_WIRE, depth_rows: u64 = 1)
+    -> Vec<u8> fails { Fault } {
+    if wire.len() > limit { fail bad_pack() }
+    // Error packets can be HTTP 200. Only a definitive miss is negative-cacheable.
+    if std.bytes.eq(wire, "0049ERR upload-pack: not our ref $wanted") ||
+        std.bytes.eq(wire, "004aERR upload-pack: not our ref $wanted\n") { fail missing() }
+    if !std.bytes.starts_with(wire, "0011shallow-info\n") { return unframe_pack(wire, limit)? }
+    let r = std.bytes.Reader.new(wire[17..wire.len()])
+    // A depth-one fetch can report one shallow boundary per wanted commit.
+    let remaining = depth_rows
+    loop {
+        let header = r.take(4) ?? fail bad_pack()
+        if std.bytes.eq(header, "0001") { break }
+        if remaining == 0 { fail bad_pack() }
+        remaining -= 1
+        let newline = std.bytes.eq(header, "0035")
+        if !newline && !std.bytes.eq(header, "0034") { fail bad_pack() }
+        if !std.bytes.eq(r.take(8) ?? fail bad_pack(), "shallow ") { fail bad_pack() }
+        let oid = std.text.from_utf8_slice(r.take(40) ?? fail bad_pack()) ?? fail bad_pack()
+        if !object_id(oid) || (newline && (r.u8() ?? fail bad_pack()) != '\n') { fail bad_pack() }
+    }
+    unframe_pack(wire[17+r.pos()..wire.len()], limit)?
+}
+
+// Only the object header is textual. The rest of a commit or signed tag can
+// include arbitrary bytes in a non-UTF-8 encoding.
+priv fn header_oid(bytes: [u8], prefix: str) -> str fails { Fault } {
+    let end = prefix.len() + 40
+    if bytes.len() <= end || !std.bytes.starts_with(bytes, prefix) || bytes[end] != '\n' {
+        fail bad_pack()
+    }
+    let oid = std.text.from_utf8_slice(bytes[prefix.len()..end]) ?? fail bad_pack()
+    if !object_id(oid) { fail bad_pack() }
+    oid
+}
+
+// Follow the verified object graph from the requested ID. Pack ordering says
+// nothing about which object was requested. A tag may point to another tag.
+priv fn pinned_commit(objects: Vec<PackedObject>, wanted: str) -> (str, str) fails { Fault } {
+    let current = wanted.clone()
+    let expected: u8 = 0
+    for depth in 0..objects.len() {
+        let next = ""
+        for object in objects {
+            if object.oid != current { continue }
+            if expected != 0 && object.kind != expected { fail bad_pack() }
+            let bytes = object.bytes.view_of()
+            if object.kind == 1 {
+                if depth + 1 != objects.len() { fail bad_pack() }
+                return (move current, header_oid(bytes, "tree ")?)
+            }
+            next = header_oid(bytes, "object ")?
+            let target = bytes[48..bytes.len()]
+            if std.bytes.starts_with(target, "type commit\n") { expected = 1 }
+            else if std.bytes.starts_with(target, "type tag\n") { expected = 4 }
+            else if std.bytes.starts_with(target, "type tree\n") || std.bytes.starts_with(target, "type blob\n") {
+                fail missing()
+            } else { fail bad_pack() }
+            break
+        }
+        if next.is_empty() { fail bad_pack() }
+        current = move next
+    }
+    fail bad_pack()
+}
+
+// GitHub permits only tree:0. Ask for one commit without its parents or
+// tree, or explicitly ask for exactly one tree without any of its children.
+priv fn metadata_pack(repo: str, oid: str, commit: bool) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    if !object_id(oid) { fail invalid("expected a full Git object ID") }
+    let depth = if commit { "000ddeepen 1\n" } else { "" }
+    let post = "0012command=fetch\n00010032want $oid\n${depth}0012filter tree:0\n000eofs-delta\n0010no-progress\n0009done\n0000"
+    let limit = if commit { COMMIT_WIRE } else { TREE_WIRE }
+    let wire = upload_pack(repo, post, limit)?
+    commit_pack(wire, oid, limit)?
+}
+
+priv fn fetch_commit(repo: str, oid: str) -> (str, str) needs { Storage, Http, Runtime } fails { Fault } {
+    let pack = metadata_pack(repo, oid, true)?
+    let objects = unpack_objects(pack, .Commit)?
+    let (commit, tree) = pinned_commit(objects, oid)?
+    // A pin already paid for this verified header. The root can now be
+    // fetched by ID without requesting the commit a second time.
+    cache_put("commit-tree/$repo/$commit", tree)?
+    (move commit, move tree)
+}
+
+pub fn validate_commit(repo: str, oid: str) -> str needs { Storage, Http, Runtime } fails { Fault } {
+    let (commit, _) = fetch_commit(repo, oid)?
+    commit
+}
+
+// Peeling in ls-refs identifies targets but cannot certify their types. Git
+// may omit a blob or tree with tree:0. Return only hash-checked targets.
+// An empty tree ID means the object was present but was not a commit.
+priv fn fetch_tag_targets(repo: str, ids: Vec<str>) -> Vec<(str, str)> needs { Storage, Http, Runtime } fails { Fault } {
+    if ids.len() > TAG_WINDOW { fail bad_pack() }
+    let post = "0012command=fetch\n0001"
+    let wants = Map.new<str, bool>()
+    for oid in ids {
+        if !object_id(oid) { fail bad_pack() }
+        if wants.contains(oid) { continue }
+        wants.insert(oid.clone(), true)
+        post.push("0032want $oid\n")
+    }
+    if wants.len() < 2 { return [] }
+    post.push("000ddeepen 1\n0012filter tree:0\n000eofs-delta\n0010no-progress\n0009done\n0000")
+    let wire = upload_pack(repo, post, COMMIT_WIRE)?
+    let pack = commit_pack(wire, "", COMMIT_WIRE, wants.len())?
+    let objects = unpack_objects(pack, .TagTargets { count: wants.len() })?
+    let verified: Vec<(str, str)> = []
+    for obj in move objects {
+        if !wants.contains(obj.oid) { fail bad_pack() }
+        let tree = if obj.kind == 1 { header_oid(obj.bytes, "tree ")? } else { "" }
+        verified.push((move obj.oid, move tree))
+    }
+    verified
+}
+
+test "treeless Git scans bound shallow boundaries by the number of wanted targets" {
+    let first = "0000000000000000000000000000000000000001"
+    let last = "0000000000000000000000000000000000000002"
+    let rows = "0011shallow-info\n0034shallow ${first}0035shallow $last\n"
+    let reply = "${rows}0001000dpackfile\n0006\x01x0000"
+    assert commit_pack(reply, "", COMMIT_WIRE, 2)? == ['x']
+    assert (try commit_pack(reply, first)).is_err()
+}

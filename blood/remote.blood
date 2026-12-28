@@ -1,0 +1,592 @@
+/// Trees carry modes, object IDs and sizes. Reading file bytes uses a separate
+/// endpoint. REST, Git and the raw CDN have independent rate limits.
+namespace bloodfs
+
+// In the same order as native/http.c.
+priv const TREE_API: i32 = 0
+priv const RAW_FILE: i32 = 1
+priv const BLOB_API: i32 = 2
+priv const GIT_UPLOAD: i32 = 3
+priv const RAW_SIZE: i32 = 4
+priv const RAW_INITIAL: i32 = 5
+priv const MAX_CONTROL: u64 = 16 * 1024 * 1024
+priv const MAX_RANGE: u64 = 4 * BLOCK_BYTES
+
+// Deliberately move-only. The pointer owns one libcurl response buffer, and
+// Http.finish consumes that ownership exactly once even on a failed transfer.
+@repr(C)
+priv struct Download {
+    priv buffer: std.ffi.Ptr<u8>
+    priv length: u64
+    priv retry_at: u64
+    priv status: i32
+    priv secondary: i32
+    priv reset_at: u64
+    priv allowance: u64
+    priv remaining: u64
+    priv object_size: u64
+    priv repository_id: u64
+}
+
+pub shareable extern service Http {
+    priv fn raw_wait_us() -> u64 = "ghfs_raw_wait_us";
+    priv fn acquire(kind: i32) -> i32 = "ghfs_http_acquire";
+    priv fn release(slot: i32) = "ghfs_http_release";
+    priv fn request(slot: i32, kind: i32, path: [u8], post: [u8], size: u64, offset: u64, limit: u64) -> Download = "ghfs_http_request";
+    priv fn copy(response: Download, offset: u64, mut bytes: [u8]) -> i32 = "ghfs_http_copy";
+    priv fn finish(move response: Download) = "ghfs_http_finish";
+}
+
+priv fn remote_error(status: i32) -> Fault {
+    match status {
+        301 | 302 | 307 | 308 => Fault { code: std.os.EIO,
+            message: "GitHub redirected this request. Check the current owner and repository name." },
+        404 | 409 | 422 => Fault { code: std.os.ENOENT, message: "repository, ref or object missing" },
+        401 => Fault { code: std.os.EACCES, message: "GitHub rejected credentials" },
+        403 => Fault { code: std.os.EACCES, message: "GitHub denied access. Check GH_TOKEN" },
+        n if n < 0 => Fault { code: -n, message: "GitHub transfer failed or exceeded its response limit" },
+        _ => Fault { code: std.os.EIO, message: "unexpected GitHub HTTP status $status" },
+    }
+}
+
+priv fn limited(endpoint: str, retry_at: u64, now: u64) -> Fault {
+    let wait = if retry_at > now { retry_at - now } else { 0 }
+    Fault { code: std.os.EAGAIN, retry_at, message: "GitHub $endpoint rate limit or service pause. Retry in ${wait}s (Unix $retry_at)" }
+}
+
+priv fn send(kind: i32, path: str, post: [u8], size: u64, offset: u64, limit: u64) -> Download
+    needs { Http, Storage, Runtime } fails { Fault } {
+    // Offline is a transport invariant too. A new metadata fast path must
+    // never need to know every call site that might reach libcurl.
+    require_network()?
+    // Take a shared endpoint slot before reading the cooldown. Record a
+    // new pause before releasing the slot, including for other processes.
+    let rest = kind == TREE_API || kind == BLOB_API
+    if rest && Runtime.no_rest() != 0 {
+        fail Fault { code: std.os.EAGAIN, rest_reserved: true,
+            message: "GitHub REST requests disabled by GHFS_NO_REST" }
+    }
+    let slot = Http.acquire(kind)
+    if slot < 0 { fail Fault { code: -slot, message: "cannot acquire GitHub request slot" } }
+    defer Http.release(slot)
+    if !rest { return send_once(slot, kind, path, post, size, offset, limit)? }
+
+    // A transferred repository still works at its old mount path. Rebuild
+    // only the numeric prefix of GitHub's API route. Keep the original
+    // origin, credentials, resource, query, range and response budget.
+    if !path.starts_with("/repos/") { fail invalid("invalid repository API path") }
+    let owner_end = std.text.find_byte_in(path, 7, path.len(), '/')
+    if owner_end == path.len() { fail invalid("missing repository name") }
+    let end = std.text.find_byte_in(path, owner_end + 1, path.len(), '/')
+    let key = "moved/${path[7..end]}"
+    let suffix = path[end..path.len()]
+    if cache_read(key, 0, 17)? is .Some(route) && route.len() == 16 &&
+        fresh(std.bytes.load_u64_le(route, 0), std.num.min(300, Runtime.ttl())) {
+        let id = std.bytes.load_u64_le(route, 8)
+        if id != 0 {
+            return send_once(slot, kind, "/repositories/$id$suffix", post, size, offset, limit)?
+        }
+    }
+    let first = send_once(slot, kind, path, post, size, offset, limit)?
+    let id = first.repository_id
+    if id == 0 || (first.status != 301 && first.status != 308) { return move first }
+    Http.finish(move first)
+    let data = std.bytes.Bytes.with_capacity(16)
+    data.push_u64_le(Runtime.wall_seconds())
+    data.push_u64_le(id)
+    cache_put(key, data)?
+    // A permanent redirect spends a REST point too. Check the shared
+    // budget again under the same slot before making the one allowed hop.
+    send_once(slot, kind, "/repositories/$id$suffix", post, size, offset, limit)?
+}
+
+priv fn send_once(slot: i32, kind: i32, path: str, post: [u8], size: u64, offset: u64, limit: u64) -> Download
+    needs { Http, Storage, Runtime } fails { Fault } {
+    let rest = kind == TREE_API || kind == BLOB_API
+    let endpoint = if rest { "rest" } else if kind == GIT_UPLOAD { "git" } else { "raw" }
+    let resume = cache_retry_at(endpoint)?
+    let current = Runtime.wall_seconds()
+    // Decide under the same lock as the request. Processes already waiting
+    // behind a low-budget response must also leave the remaining points alone.
+    if rest && cache_retry_at("reserve")? > current {
+        if kind == BLOB_API && resume > current { fail limited(endpoint, resume, current) }
+        fail Fault { code: std.os.EAGAIN, rest_reserved: true,
+            message: "GitHub REST requests reserved for other tools. This operation requires REST." }
+    }
+    if resume > current { fail limited(endpoint, resume, current) }
+
+    let transfer = Http.request(slot, kind, path, post, size, offset, limit)
+    record_budget(transfer, endpoint, rest, current, resume) catch {
+        e => { Http.finish(move transfer); fail e }
+    }
+    move transfer
+}
+
+priv fn record_budget(transfer: Download, endpoint: str, rest: bool, current: u64, resume: u64)
+    needs { Storage, Runtime } fails { Fault } {
+    // The last successful request can spend the final point. Serve that
+    // response normally and honor the reset time on subsequent requests.
+    let retry_at = transfer.retry_at
+    if retry_at != 0 {
+        let now = Runtime.wall_seconds()
+        if transfer.secondary != 0 {
+            let until = cache_backoff(endpoint, resume, now, retry_at)?
+            fail limited(endpoint, until, now)
+        }
+        if retry_at > now { cache_defer(endpoint, retry_at)? }
+        if transfer.status == 429 || transfer.status == 403 || transfer.status == 503 {
+            fail limited(endpoint, retry_at, now)
+        }
+    } else if resume != 0 && (transfer.status == 200 || transfer.status == 206) {
+        cache_resumed(endpoint, resume)?
+    }
+    if rest && transfer.reset_at > current {
+        account_rest(Runtime.wall_seconds(), transfer.reset_at, transfer.allowance, transfer.remaining)?
+    }
+}
+
+// Leave room for other tools that use this IP or token. The reported
+// limit varies by account. Some gateways only send remaining and reset.
+priv fn rest_reserve(allowance: u64) -> u64 {
+    std.num.max(5, allowance / 10)
+}
+
+// GitHub's hourly balance can still be high during a short burst. For
+// larger budgets, sample one response per minute. A total drop of 300
+// including that first request leaves room below the separate per-minute
+// limit. A shared token's other users contribute to the observed drop too.
+priv const REST_BURST: u64 = 300
+
+priv fn account_rest(now: u64, reset: u64, allowance: u64, remaining: u64)
+    needs { Storage } fails { Fault } {
+    if reset <= now { return }
+    if remaining <= rest_reserve(allowance) {
+        cache_defer("reserve", reset)?
+        return
+    }
+    if allowance < REST_BURST || remaining > allowance { return }
+    // The REST permit serializes observers across processes. Only the
+    // sample is evictable. The resulting pause lives in the policy row.
+    let key = "budget/rest"
+    if cache_read(key, 0, 33)? is .Some(data) && data.len() == 32 {
+        let at = std.bytes.load_u64_le(data, 0)
+        let prior = std.bytes.load_u64_le(data, 24)
+        if now >= at && now - at < 60 && std.bytes.load_u64_le(data, 8) == reset &&
+            std.bytes.load_u64_le(data, 16) == allowance && prior >= remaining && prior <= allowance {
+            if prior - remaining >= REST_BURST - 1 { cache_defer("reserve", now + 60)? }
+            return
+        }
+    }
+    let sample = std.bytes.Bytes.with_capacity(32)
+    sample.push_u64_le(now)
+    sample.push_u64_le(reset)
+    sample.push_u64_le(allowance)
+    sample.push_u64_le(remaining)
+    cache_put(key, sample)?
+}
+
+test "REST burst samples expire after one minute and never span reset windows" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-burst")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        account_rest(100, 3000, 5000, 4999)?
+        account_rest(160, 3000, 5000, 4000)?
+        account_rest(161, 3001, 5000, 3500)?
+        account_rest(162, 3001, 5000, 4999)?
+        account_rest(163, 3001, 5000, 4701)?
+        assert cache_retry_at("reserve")? == 0
+        cache_open(path)?
+        account_rest(221, 3001, 5000, 4700)?
+        assert cache_retry_at("reserve")? == 281
+        account_rest(282, 3001, 5000, 500)?
+        assert cache_retry_at("reserve")? == 3001
+        cache_prune()?
+        assert cache_retry_at("reserve")? == 3001 && cache_retry_at("rest")? == 0
+    }
+}
+
+test "reserve one tenth of the reported REST allowance with a five point floor" {
+    assert rest_reserve(0) == 5
+    assert rest_reserve(60) == 6
+    assert rest_reserve(1000) == 100
+    assert rest_reserve(5000) == 500
+}
+
+priv fn response_bytes(transfer: Download, offset: u64, mut target: [u8]) needs { Http } fails { Fault } {
+    if Http.copy(transfer, offset, mut target) != 0 {
+        fail Fault { code: std.os.EIO, message: "invalid response length" }
+    }
+}
+
+priv fn exchange(kind: i32, path: str, post: [u8], size: u64, offset: u64, limit: u64) -> (i32, Vec<u8>, u64)
+    needs { Http, Storage, Runtime } fails { Fault } {
+    let transfer = send(kind, path, post, size, offset, limit)?
+    defer Http.finish(move transfer)
+    let status = transfer.status
+    // A HEAD response has a content length but no allocated body. Never
+    // expose private response text in diagnostics.
+    let length = if kind != RAW_SIZE && (status == 200 || status == 206) { transfer.length } else { 0 }
+    let response: Vec<u8> = Vec.filled(length, 0)
+    response_bytes(transfer, 0, mut response.slice_mut(0, length))?
+    let total = if kind == RAW_INITIAL { transfer.object_size } else { transfer.length }
+    (status, move response, total)
+}
+
+priv fn request(kind: i32, path: str, post: [u8], size: u64, offset: u64, limit: u64) -> Vec<u8>
+    needs { Http, Storage, Runtime } fails { Fault } {
+    let (status, response, _) = exchange(kind, path, post, size, offset, limit)?
+    if status != 200 && status != 206 { fail remote_error(status) }
+    response
+}
+
+@derive(std.Json)
+priv struct GithubEntry {
+    path: str
+    mode: str
+    @std.Json(rename: "type") kind: str
+    sha: str
+    size: Option<u64>
+}
+
+priv fn invalid_tree() -> Fault {
+    Fault { code: std.os.EIO, message: "invalid GitHub tree" }
+}
+
+priv fn tree_limit() -> Fault {
+    Fault { code: std.os.EFBIG, message: "GitHub tree is truncated or too large" }
+}
+
+priv fn GithubEntry.entry(move e: GithubEntry, recursive: bool) -> Entry fails { Fault } {
+    if !object_id(e.sha) { fail invalid_tree() }
+    // JSON can lose the distinction between a literal replacement character
+    // and arbitrary Git bytes. Request the binary tree for this directory.
+    if e.path.contains("\u{fffd}") { fail tree_limit() }
+    if recursive {
+        if e.path.len() > 4096 { fail tree_limit() }
+        let from: u64 = 0
+        loop {
+            let end = std.text.find_byte_in(e.path, from, e.path.len(), '/')
+            if end - from > 255 { fail tree_limit() }
+            if !valid_component(e.path[from..end]) { fail invalid_tree() }
+            if end == e.path.len() { break }
+            from = end + 1
+        }
+    } else if !valid_component(e.path) { fail invalid_tree() }
+    let mode: u32 = match e.mode {
+        "040000" if e.kind == "tree" => DIR_MODE,
+        "100644" | "100664" if e.kind == "blob" => 0o100400,
+        "100755" if e.kind == "blob" => 0o100500,
+        "120000" if e.kind == "blob" => LINK_MODE,
+        // The mount exposes gitlinks as empty files, without traversing submodules.
+        "160000" if e.kind == "commit" => 0o100400,
+        _ => fail invalid_tree(),
+    }
+    let size: u64 = if e.kind == "blob" { e.size ?? fail invalid_tree() } else { 0 }
+    // File offsets must fit off_t. Higher values include the internal
+    // size marker for Git trees whose blob sizes are not known yet.
+    if size > std.i64.MAX.to_u64() { fail invalid_tree() }
+    Entry { name: move e.path, mode, size, oid: move e.sha }
+}
+
+// Decode one GitHub row at a time into the final vector. Braces give a
+// cheap allocation hint even for a wide directory. Never trust this count
+// for validation, as names and unknown fields can contain braces too.
+priv fn GithubEntry.rows(bytes: [u8], mut at: u64, recursive: bool) -> Vec<Entry>
+    fails { Fault, std.json.Bad } {
+    if std.json.lex(bytes, mut at) != .OpenList { fail invalid_tree() }
+    at = std.json.skip_ws(bytes, at)
+    if at < bytes.len && bytes[at] == ']' {
+        at += 1
+        return []
+    }
+    let entries: Vec<Entry> = Vec.with_capacity(std.num.min(100_000, std.bytes.count_byte(bytes, '{')))
+    loop {
+        if entries.len() == 100_000 { fail tree_limit() }
+        let row: GithubEntry = std.Json.from_json_at(bytes, mut at, 2)?
+        entries.push(GithubEntry.entry(move row, recursive)?)
+        match std.json.lex(bytes, mut at) {
+            .CloseList => break,
+            .Comma => (),
+            _ => fail invalid_tree(),
+        }
+    }
+    entries
+}
+
+priv fn parse_tree(bytes: [u8], recursive: bool = false) -> Tree fails { Fault } {
+    try {
+        let at: u64 = 0
+        if std.json.lex(bytes, mut at) != .Open { fail invalid_tree() }
+        let sha = ""
+        let truncated: Option<bool> = .None
+        let entries: Option<Vec<Entry>> = .None
+        loop {
+            let key = std.json.get_str(bytes, mut at)?
+            if std.json.lex(bytes, mut at) != .Colon { fail invalid_tree() }
+            match key {
+                "sha" => {
+                    if !sha.is_empty() { fail invalid_tree() }
+                    sha = std.json.get_str(bytes, mut at)?
+                    if !object_id(sha) { fail invalid_tree() }
+                },
+                "truncated" => {
+                    if truncated.is_some() { fail invalid_tree() }
+                    truncated = .Some(std.Json.from_json_at<bool>(bytes, mut at, 1)?)
+                },
+                "tree" => {
+                    if entries.is_some() { fail invalid_tree() }
+                    entries = .Some(GithubEntry.rows(bytes, mut at, recursive)?)
+                },
+                _ => std.json.skip_value_at(bytes, mut at, 1)?,
+            }
+            match std.json.lex(bytes, mut at) {
+                .Close => break,
+                .Comma => (),
+                _ => fail invalid_tree(),
+            }
+        }
+        if std.json.skip_ws(bytes, at) != bytes.len || sha.is_empty() { fail invalid_tree() }
+        let rows = entries ?? fail invalid_tree()
+        if truncated ?? fail invalid_tree() { fail tree_limit() }
+        Tree { sha: move sha, entries: move rows }
+    } catch {
+        std.json.Bad { .. } => fail invalid_tree(),
+        _ => ?
+    }
+}
+
+priv fn tree_path(repo: str, selector: str) -> str {
+    let path = "/repos/$repo/git/trees/"
+    std.url.encode_component(mut path, selector)
+    path
+}
+
+priv fn rest_tree(repo: str, selector: str) -> Tree needs { Http, Storage, Runtime } fails { Fault } {
+    let bytes = request(TREE_API, tree_path(repo, selector), "", 0, 0, MAX_CONTROL)?
+    parse_tree(bytes.view_of())?
+}
+
+pub fn fetch_tree(repo: str, selector: str, root: bool = true) -> Tree needs { Http, Storage, Runtime } fails { Fault } {
+    rest_tree(repo, selector) catch {
+        e => {
+            // A wide directory can fit the compact Git representation even
+            // when GitHub's JSON exceeds the parser budget. An actual rate
+            // limit or permission failure must not start another transfer.
+            if !e.rest_reserved && e.code != std.os.EFBIG { fail e }
+            let id = if selector == "HEAD" { resolve_ref(repo, selector)? } else { selector.clone() }
+            let tree = git_tree(repo, id, root)?
+            if e.code == std.os.EFBIG {
+                let key = if root { root_key(repo, id) } else { page_key(repo, id) }
+                cache_put("unsized/$key", "${std.u64.MAX}")?
+            }
+            tree
+        }
+    }
+}
+
+/// GitHub marks oversized recursive snapshots as truncated. Never expose a
+/// partial tree. The caller falls back to walking individual directories.
+pub fn fetch_recursive(repo: str, selector: str) -> Option<Tree> needs { Http, Storage, Runtime } fails { Fault } {
+    try {
+        let path = "${tree_path(repo, selector)}?recursive=1"
+        let bytes = request(TREE_API, path, "", 0, 0, MAX_CONTROL)?
+        .Some(parse_tree(bytes.view_of(), true)?)
+    } catch {
+        Fault { code, .. } if code == std.os.EFBIG => .None,
+        err => fail err,
+    }
+}
+
+priv fn upload_pack(repo: str, body: str, limit: u64) -> Vec<u8>
+    needs { Http, Storage, Runtime } fails { Fault } {
+    request(GIT_UPLOAD, "/$repo.git/git-upload-pack", body, 0, 0, limit)?
+}
+
+priv fn git_refs(repo: str, selector: str) -> Vec<u8> needs { Http, Storage, Runtime } fails { Fault } {
+    upload_pack(repo, ls_refs_request(selector), MAX_CONTROL)?
+}
+
+pub fn fetch_refs(repo: str) -> Vec<str> needs { Http, Storage, Runtime } fails { Fault } {
+    let bytes = git_refs(repo, "")?
+    parse_refs(bytes.view_of())?
+}
+
+pub fn fetch_catalog(repo: str) -> Map<str, str> needs { Storage, Http, Runtime } fails { Fault } {
+    let bytes = git_refs(repo, "")?
+    parse_catalog(bytes.view_of())?
+}
+
+pub fn resolve_ref(repo: str, selector: str) -> str needs { Http, Storage, Runtime } fails { Fault } {
+    let bytes = git_refs(repo, selector)?
+    parse_ref(bytes.view_of(), selector)?
+}
+
+priv fn raw_path(repo: str, commit: str, path: str) -> str {
+    let out = "/$repo/$commit"
+    for part in path.split_views("/") {
+        out.push("/")
+        if part.starts_with("\0") { std.url.encode_component_bytes(mut out, binary_name(part)) }
+        else { std.url.encode_component(mut out, part) }
+    }
+    out
+}
+
+// Git's object identity covers the header as well as the original binary bytes.
+// This is only for comparison with the blob ID from the authenticated tree.
+priv fn blob_oid(bytes: [u8]) -> str {
+    let hash = std.crypto.Sha1.new()
+    hash.update("blob ${bytes.len()}\0")
+    hash.update(bytes)
+    std.enc.hex_str(hash.finish())
+}
+
+// Some Git hosts reject explicit blob IDs. Remember that for both scans
+// and single-object reads, without disabling ref lookups for the repository.
+priv fn batch_pause_key(repo: str, measure: bool) -> str {
+    // A large unknown file says nothing about support for ordinary
+    // wants, including the explicit single object needed by a symlink.
+    if measure { "unsized-disabled/$repo" } else { "batch-disabled/$repo" }
+}
+
+priv fn blob_wants_enabled(repo: str, measure: bool = false) -> bool needs { Storage, Runtime } fails { Fault } {
+    let .Some(bytes) = cache_read(batch_pause_key(repo, measure), 0, 32)? else { return true }
+    Runtime.wall_seconds() >= (std.json.decode_bytes<u64>(bytes) ?? 0)
+}
+
+priv fn pause_blob_wants(repo: str, retry_at: u64, measure: bool = false) needs { Storage, Runtime } fails { Fault } {
+    let resume = std.num.max(Runtime.wall_seconds() + 60, retry_at)
+    cache_put(batch_pause_key(repo, measure), "$resume")?
+}
+
+priv fn download_blob(kind: i32, path: str, node: Node, offset: u64, length: u64)
+    -> Vec<u8> needs { Http, Storage, Runtime } fails { Fault } {
+    let transfer = send(kind, path, "", node.size, offset, length)?
+    defer Http.finish(move transfer)
+    let status = transfer.status
+    if status == 416 || status == -std.os.ERANGE || (status == -std.os.EFBIG && length == node.size) ||
+        ((status == 200 || status == 206) && transfer.length != length) {
+        // A fresh lookup can measure the file again. Do not retry this
+        // read, or let an invalid response replace any cached bytes.
+        discard_length(node) ?? ()
+        fail Fault { code: std.os.EIO, message: "GitHub blob size or range mismatch" }
+    }
+    if status != 206 && (status != 200 || length != node.size) { fail remote_error(status) }
+    let first = std.num.min(length, BLOCK_BYTES)
+    let bytes = Vec.filled<u8>(first, 0)
+    if length > BLOCK_BYTES {
+        // The exact Content-Range and body length are checked before any
+        // publication. Drain the mapped response through one reusable block,
+        // leaving the requested first block in the caller's buffer.
+        let at = (length - 1) / BLOCK_BYTES * BLOCK_BYTES
+        while at > 0 {
+            let n = std.num.min(length - at, BLOCK_BYTES)
+            response_bytes(transfer, at, mut bytes.slice_mut(0, n))?
+            cache_put("blob/${node.oid}/${offset + at}", bytes[0..n])?
+            at -= BLOCK_BYTES
+        }
+    }
+    response_bytes(transfer, 0, mut bytes.slice_mut(0, first))?
+    if length == node.size && blob_oid(bytes) != node.oid {
+        fail Fault { code: std.os.EIO, message: "GitHub blob ID mismatch" }
+    }
+    bytes
+}
+
+// Explicit Git wants spend no REST points and verify the complete blob.
+// Never request an entire large object to satisfy a small range.
+priv fn fetch_object(node: Node, offset: u64, length: u64)
+    -> Vec<u8> needs { Http, Storage, Runtime } fails { Fault } {
+    let blob = "/repos/${node.repo}/git/blobs/${node.oid}"
+    if length == node.size && length <= PACK_BYTES && blob_wants_enabled(node.repo)? {
+        let want = Entry { name: "", mode: node.mode, size: length, oid: node.oid.clone() }
+        let blobs = fetch_batch(node.repo, [move want]) catch {
+            e => {
+                if e.code == std.os.EINTR { fail e }
+                pause_blob_wants(node.repo, e.retry_at)?
+                return download_blob(BLOB_API, blob, node, offset, length)?
+            }
+        }
+        return blobs.pop() ?? fail bad_pack()
+    }
+    download_blob(BLOB_API, blob, node, offset, length)?
+}
+
+// Returns the requested block. A sequential partial range can fill the
+// following blocks in the same locked window, up to MAX_RANGE in total.
+priv fn fetch_block(node: Node, offset: u64, length: u64) -> Vec<u8> needs { Http, Storage, Runtime } fails { Fault } {
+    let size = node.size
+    if length > MAX_RANGE || offset > size || length > size - offset || !object_id(node.oid) ||
+        (length > BLOCK_BYTES && (offset == 0 || offset % BLOCK_BYTES != 0)) {
+        fail Fault { code: std.os.EINVAL, message: "invalid GitHub byte range or blob ID" }
+    }
+    if length == 0 { return [] }
+    // Fetch a link by ID because a path endpoint may resolve its target.
+    if node.mode == LINK_MODE { return fetch_object(node, offset, length)? }
+    let path = raw_path(node.repo, node.commit, node.path)
+    download_blob(RAW_FILE, path, node, offset, length) catch {
+        e => {
+            // A private path can be hidden by the CDN. Rate limits, bad
+            // content and transport errors never trigger another transfer.
+            if e.code != std.os.ENOENT && e.code != std.os.EACCES { fail e }
+            fetch_object(node, offset, length)?
+        },
+    }
+}
+
+test "GitHub paths encode the selector and individual filename bytes once" {
+    assert tree_path("o/r", "a/x%23") == "/repos/o/r/git/trees/a%2Fx%2523"
+    assert raw_path("o/r", "sha", "x y/λ#?%") == "/o/r/sha/x%20y/%CE%BB%23%3F%25"
+}
+
+test "one GitHub tree carries sizes and readonly modes, including an empty blob" {
+    let response = """
+    {"sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d","truncated":false,"tree":[
+        {"mode":"040000","type":"tree","path":"lib","sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"},
+        {"mode":"100644","type":"blob","path":"README","size":0,"sha":"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"},
+        {"mode":"100755","type":"blob","path":"run","size":13,"sha":"980a0d5f19a64b4b30a87d4206aade58726b60e3"},
+        {"mode":"120000","type":"blob","path":"alias","size":13,"sha":"980a0d5f19a64b4b30a87d4206aade58726b60e3"},
+        {"mode":"160000","type":"commit","path":"submodule","sha":"7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"}]}
+    """
+    let t = parse_tree(response)?
+    assert t.sha == "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d" && t.entries.len() == 5
+    assert t.entries[0].mode == DIR_MODE && t.entries[0].size == 0
+    assert t.entries[1].mode == 0o100400 && t.entries[1].size == 0
+    assert t.entries[2].mode == 0o100500 && t.entries[2].size == 13
+    assert t.entries[3].mode == LINK_MODE
+    assert t.entries[4].mode == 0o100400 && t.entries[4].size == 0
+    let nested = response.replace("lib", "src/lib")
+    assert parse_tree(nested, true)?.entries[0].name == "src/lib"
+    assert (try parse_tree(nested)).is_err()
+    assert (try parse_tree(response.replace("lib", "src/../lib"), true)).is_err()
+    assert (try parse_tree(response.replace("false", "true"))).is_err()
+    assert (try parse_tree(response.replace("lib", "../lib"))).is_err()
+    assert (try parse_tree(response.replace("100644", "040000"))).is_err()
+    assert (try parse_tree(response.replace("\"size\":0,", ""))).is_err()
+    assert (try parse_tree(response.replace("980a0d", "xyz"))).is_err()
+}
+
+test "verify complete Git blobs with the size and NUL-terminated header" {
+    let id = "980a0d5f19a64b4b30a87d4206aade58726b60e3"
+    assert blob_oid("Hello World!\n") == id
+    assert blob_oid("HELLO WORLD!\n") != id
+    assert blob_oid("") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+}
+
+test "an unsupported Git blob want pauses that repository across restarts" {
+    provide { Storage, Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-blob-wants")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        assert blob_wants_enabled("o/r")?
+        let deadline = Runtime.wall_seconds() + 3600
+        pause_blob_wants("o/r", deadline)?
+        cache_open(path)?
+        assert cache_get("batch-disabled/o/r")? == .Some(std.bytes.of_str("$deadline"))
+        assert !blob_wants_enabled("o/r")? && blob_wants_enabled("o/other")?
+        cache_put("batch-disabled/o/r", "1")?
+        assert blob_wants_enabled("o/r")?
+    }
+}

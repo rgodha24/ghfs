@@ -1,0 +1,145 @@
+/// Mount and CLI paths share one grammar. Only ref components are percent-encoded.
+namespace bloodfs
+
+pub const DIR_MODE: u32 = 0o40500
+pub const LINK_MODE: u32 = 0o120777
+
+pub fn missing() -> Fault {
+    Fault { code: std.os.ENOENT, message: "no such file or directory" }
+}
+
+pub fn invalid(message: str) -> Fault {
+    Fault { code: std.os.EINVAL, message: message.clone() }
+}
+
+priv fn owner_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name.starts_with("-") || name.ends_with("-") {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c != '-' && !std.text.is_ascii_alnum(c) { return false }
+    }
+    true
+}
+
+priv fn repo_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 || name.starts_with("._") || name == ".DS_Store" ||
+        (name.len() == 4 && std.text.ascii_lower_str(name) == ".git") {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '.' && c != '_' { return false }
+    }
+    true
+}
+
+pub fn valid_component(name: str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." &&
+        !name.contains("/") && !name.contains("\0")
+}
+
+pub fn ref_component(name: str) -> str { name.replace("%", "%25").replace("/", "%2F") }
+
+priv fn ref_byte(c: u8) -> u8 fails { Fault } {
+    let .Some(n) = std.enc.hex_nibble(c) else { fail missing() }
+    n
+}
+
+pub fn ref_name(component: str) -> str fails { Fault } {
+    let bytes = std.bytes.Bytes.with_capacity(component.len())
+    let i: u64 = 0
+    while i < component.len() {
+        let b = component.byte(i)
+        if b == '%' {
+            if i + 3 > component.len() { fail missing() }
+            bytes.push_byte(ref_byte(component.byte(i+1))? * 16 + ref_byte(component.byte(i+2))?)
+            i += 3
+        } else {
+            bytes.push_byte(b)
+            i += 1
+        }
+    }
+    let name = bytes.to_str() catch { std.Malformed { .. } => fail missing() }
+    if name.contains("..") || name.contains("@{") || name.ends_with(".") { fail missing() }
+    for part in name.split("/") {
+        if !valid_component(part) || part.starts_with(".") || part.ends_with(".lock") {
+            fail missing()
+        }
+    }
+    for b in bytes.view_of() {
+        if b <= 32 || b == 127 || b == ':' || b == '?' || b == '*' || b == '[' ||
+            b == '~' || b == '^' || b == '\\' { fail missing() }
+    }
+    if name.len() == 40 {
+        let lower = std.text.ascii_lower_str(name)
+        if std.enc.is_lower_hex(lower) { return lower }
+    }
+    name
+}
+
+pub struct Address {
+    pub by_ref: bool
+    pub owner: str = ""
+    pub repo: str = ""
+    pub selector: str = ""
+    pub parts: Vec<str> = []
+}
+
+pub fn address(path: str) -> Address fails { Fault } {
+    if path.len() > 8192 || (path.len() > 4096 && file_path_bytes(path).len() > 4096) {
+        fail Fault { code: std.os.ENAMETOOLONG, message: "path too long" }
+    }
+    if path == "/" { return Address { by_ref: false } }
+    if !path.starts_with("/") { fail missing() }
+    let parts = path[1..path.len()].clone().split("/")
+    for name in parts {
+        if !valid_file_name(name) { fail missing() }
+    }
+    let by_ref = parts[0] == "by-ref"
+    let start: u64 = if by_ref { 1 } else { 0 }
+    let result = Address { by_ref }
+    if parts.len() == start { return result }
+    if !owner_ok(parts[start]) { fail missing() }
+    result.owner = std.text.ascii_lower_str(parts[start])
+    if parts.len() == start + 1 { return result }
+    if !repo_ok(parts[start + 1]) { fail missing() }
+    result.repo = "${result.owner}/${std.text.ascii_lower_str(parts[start+1])}"
+    let first: u64 = start + 2
+    if by_ref {
+        if parts.len() == first { return result }
+        result.selector = ref_name(parts[first])?
+        first += 1
+    } else {
+        result.selector = "HEAD"
+    }
+    result.parts = parts.slice(first, parts.len())
+    result
+}
+
+test "repository case folds but file and ref case survive" {
+    let d = address("/Foo/Example.rs/Some/File.MD")?
+    assert d.repo == "foo/example.rs" && d.selector == "HEAD"
+    assert d.parts[1] == "File.MD"
+    let r = address("/by-ref/ORG/.github/Fix%2fAPI%252F/a%2Fb")?
+    assert r.repo == "org/.github" && r.selector == "Fix/API%2F"
+    assert r.parts[0] == "a%2Fb"
+    assert ref_name(ref_component("br/λ/100%"))? == "br/λ/100%"
+}
+
+test "reject invalid selectors and path components before networking" {
+    let paths: Vec<str> = ["", "//", "/.git", "/a/.git", "/by-ref/a/.GIT", "/a/../b", "/a/b/c/.", "/a/%2F", "/a/b//x",
+        "/by-ref/a/b/no%00", "/by-ref/a/b/foo%2F..", "/by-ref/a/b/._branch",
+        "/by-ref/a/b/%ff", "/by-ref/a/b/ma%2", "/by-ref/a/b/.hidden"]
+    for p in paths {
+        assert (try address(p)).is_err()
+    }
+}
+
+test "virtual paths distinguish discovery directories from repositories" {
+    assert address("/")?.owner.is_empty()
+    assert address("/by-ref")?.by_ref
+    assert address("/by-ref/a/b")?.selector.is_empty()
+    assert address("/a/b")?.parts.is_empty()
+}

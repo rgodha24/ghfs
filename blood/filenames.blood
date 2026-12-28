@@ -1,0 +1,66 @@
+/// POSIX filenames are byte sequences. Keep UTF-8 paths on the ordinary
+/// string fast path. NUL cannot occur in a Git or POSIX name, so a leading
+/// NUL plus hex can represent a non-UTF-8 component internally without
+/// reserving any user-visible spelling. Never pass this marker to a C path.
+namespace bloodfs
+
+priv fn file_name_from_bytes(raw: [u8]) -> str {
+    std.bytes.to_str(raw) ?? "\0${std.enc.hex_str(raw)}"
+}
+
+priv fn binary_name(name: str) -> Vec<u8> {
+    let hex = name.strip_prefix("\0") ?? return []
+    std.enc.hex_decode_vec(hex) ?? []
+}
+
+priv fn valid_file_name(name: str) -> bool {
+    if !name.starts_with("\0") { return valid_component(name) }
+    if name.len() > 511 || !std.enc.is_lower_hex(name[1..name.len()]) { return false }
+    let raw = binary_name(name)
+    !raw.is_empty() && !std.bytes.is_valid_utf8(raw) &&
+        std.bytes.count_byte(raw, '/') == 0 && std.bytes.count_byte(raw, 0) == 0
+}
+
+// Command-line arguments are POSIX bytes too. Split only the rare word
+// containing invalid UTF-8, preserving literal percent signs and slashes.
+priv fn file_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    for arg in move std.os.args_bytes() {
+        let raw = arg.view_of()
+        if (try std.bytes.to_str(raw)) is .Ok(word) { args.push(move word); continue }
+        let path = ""
+        let start: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(raw, start, raw.len, '/')
+            path.push(file_name_from_bytes(raw[start..end]))
+            if end == raw.len { break }
+            path.push("/")
+            start = end + 1
+        }
+        args.push(move path)
+    }
+    args
+}
+
+priv fn file_path_bytes(path: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let first = true
+    for part in path.split_views("/") {
+        if !first { out.push_byte('/') }
+        first = false
+        if part.starts_with("\0") { out.push_bytes(binary_name(part)) }
+        else { out.push_str(part) }
+    }
+    out
+}
+
+test "binary names have no aliases among UTF-8 names or literal percent escapes" {
+    let name = file_name_from_bytes([255, '%', 128])
+    assert valid_file_name(name) && name != "%FF%25%80"
+    assert binary_name(name) == [255, '%', 128]
+    assert file_name_from_bytes("λ%FF") == "λ%FF"
+    assert std.bytes.eq(file_path_bytes("d/$name").view_of(), ['d', '/', 255, '%', 128])
+    for invalid in ["\0", "\0ffg", "\0FF", "\0ff2f", "\0ff00", "\061", "\0ff1", "a\0ff"] {
+        assert !valid_file_name(invalid)
+    }
+}

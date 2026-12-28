@@ -1,0 +1,44 @@
+class Ghfs < Formula
+  desc "Read GitHub repositories through a lazy, read-only filesystem"
+  homepage "https://github.com/rgodha24/ghfs"
+  version "@VERSION@"
+  license "MIT"
+
+  on_macos do
+    url "https://github.com/rgodha24/ghfs/releases/download/v@VERSION@/ghfs-aarch64-apple-darwin.tar.xz"
+    sha256 "@SHA_AARCH64_MACOS@"
+    depends_on arch: :arm64
+    depends_on macos: :sequoia
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/rgodha24/ghfs/releases/download/v@VERSION@/ghfs-aarch64-unknown-linux-gnu.tar.xz"
+      sha256 "@SHA_AARCH64_LINUX@"
+    end
+    on_intel do
+      url "https://github.com/rgodha24/ghfs/releases/download/v@VERSION@/ghfs-x86_64-unknown-linux-gnu.tar.xz"
+      sha256 "@SHA_X86_64_LINUX@"
+    end
+  end
+
+  def install
+    system "./ghfs", "--version"
+    bin.install "ghfs"
+  end
+
+  def caveats
+    return unless OS.linux?
+
+    <<~EOS
+      The Linux binary targets Ubuntu 24.04+ with libcurl, SQLite 3.35+ and libfuse 3.12+.
+      Mounting also requires access to /dev/fuse and fusermount3.
+    EOS
+  end
+
+  test do
+    assert_equal "ghfs #{version} (Blood)", shell_output("#{bin}/ghfs --version").strip
+    ENV["GHFS_CACHE_DIR"] = testpath/"cache"
+    assert_match "50GiB", shell_output("#{bin}/ghfs cache")
+  end
+end

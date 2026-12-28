@@ -1,44 +1,122 @@
 ---
 title: Nix
-description: Flake outputs and service modules.
+description: Install ghfs 0.3.0 and run a read-only mount with Home Manager or NixOS.
 ---
 
-The flake exports:
-
-- `packages.<system>.default`: the `ghfs` package
-- `homeManagerModules.default`: per-user service (systemd on Linux, launchd on macOS)
-- `nixosModules.default`: system-level daemon on Linux
-- `devShells.<system>.default`: dev shell
-
-Both modules default `services.ghfs.package` to this flake's package.
-
-## Home-Manager
+The flake supports x86-64 and ARM64 Linux, and Apple Silicon running macOS 15
+or later. See [installation](/install) for the Linux compiler's CPU requirements.
+To pin ghfs in an existing flake, add this input.
 
 ```nix
-{
-  inputs.ghfs.url = "github:rgodha24/ghfs";
-  # ...
-  home-manager.sharedModules = [ inputs.ghfs.homeManagerModules.default ];
-  home-manager.users.myuser.services.ghfs.enable = true;
-}
+inputs.ghfs.url = "github:rgodha24/ghfs/v0.3.0";
 ```
 
-Works the same under nix-darwin and NixOS.
+To try the CLI without editing your configuration, run
 
-## NixOS
+```sh
+nix run github:rgodha24/ghfs/v0.3.0 -- --version
+```
+
+| Output | Purpose |
+| --- | --- |
+| `packages.<system>.default` | ghfs 0.3.0 built with Blood |
+| `packages.<system>.blood` | Alias for the default package |
+| `packages.<system>.blood-toolchain` | Pinned Blood compiler and matching standard library |
+| `checks.<system>.ghfs` | Release build, `make check` and an installed version check |
+| `devShells.<system>.default` | Compiler, platform libraries and development tools |
+| `homeManagerModules.default` | A per-user systemd or launchd service |
+| `nixosModules.default` | A systemd system service on Linux |
+
+From a checkout, build and test with
+
+```sh
+nix build
+./result/bin/ghfs --version
+nix develop -c make check
+```
+
+Both modules run `ghfs mount`. The default mount point is `/mnt/github` on
+Linux or `/tmp/ghfs` on macOS. The service user needs permission to create
+the directory or mount on an existing empty directory.
+
+When upgrading from 0.2.x, update the flake input and remove any
+`services.ghfs.package` override selecting the Rust executable. The
+`legacy` output is gone. Stop the previous service before reusing its mount
+point. See [Upgrading from Rust](/install#upgrading-from-rust).
+
+## Home Manager
+
+Add the module to your Home Manager configuration. This example uses a
+directory the user can create without system privileges.
 
 ```nix
+{ config, ghfs, ... }:
 {
-  inputs.ghfs.url = "github:rgodha24/ghfs";
-
-  outputs = { nixpkgs, ghfs, ... }: {
-    nixosConfigurations.myBox = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        ghfs.nixosModules.default
-        { services.ghfs.enable = true; }
-      ];
-    };
+  imports = [ ghfs.homeManagerModules.default ];
+  services.ghfs = {
+    enable = true;
+    mountPoint = "${config.home.homeDirectory}/github";
   };
 }
 ```
+
+Make the `ghfs` input available to this module through `extraSpecialArgs`,
+or put the import in the flake where `ghfs` is already in scope. Omit
+`mountPoint` for the platform default. Home Manager installs the package and
+starts a user service through systemd on Linux or launchd on macOS.
+
+## NixOS
+
+FUSE restricts a private mount to its owner. Choose the account that needs
+access. The system module defaults to `root` for the service user. This example
+assumes an existing user named `alice` and an unused mount directory.
+
+```nix
+{ ghfs, ... }:
+{
+  imports = [ ghfs.nixosModules.default ];
+  systemd.tmpfiles.rules = [ "d /mnt/github 0700 alice users - -" ];
+  services.ghfs = {
+    enable = true;
+    user = "alice";
+    mountPoint = "/mnt/github";
+  };
+}
+```
+
+Supply `ghfs` through `specialArgs` or import the module from the flake.
+The Linux services put `/run/wrappers/bin` first on `PATH` so the system
+`fusermount3` wrapper takes precedence.
+
+## GitHub requests
+
+By default the mount uses GitHub Trees for file sizes. It switches to Git
+metadata when the reported REST budget drops rapidly or reaches its reserve.
+To disable REST from the first request, set `services.ghfs.noRest = true;`.
+Git and the raw CDN still need network access. A long listing can require
+a size lookup for each file. See [GitHub requests](/configuration#github-requests).
+
+Home Manager applies this setting to the mount and new login shells. The
+NixOS system module applies it to the service. Set `GHFS_NO_REST=1` in the
+owner's shell as well to run standalone commands without using REST.
+
+## Shared cache
+
+The default limit is 50 GiB. Run `ghfs cache limit 50g` as the mount owner
+to restore that limit after a change. It persists across service restarts.
+Both modules accept `services.ghfs.cacheDir`, a parent directory for the
+cache. Home Manager exports custom `cacheDir` and `mountPoint` settings as
+`GHFS_CACHE_DIR` and `GHFS_MOUNT_POINT` for the user service and shell.
+Start a new login session after changing these settings. With XDG enabled
+and no explicit cache directory, the service uses Home Manager's
+`xdg.cacheHome` just as the shell does.
+
+For the NixOS system service, set `GHFS_CACHE_DIR` in the owner's shell
+to match any custom service cache path. See [configuration](/configuration)
+for the defaults.
+
+The limit covers the current `v4` store. To clear only that store, run
+`ghfs cache prune`. To include recognized data from older versions, stop
+any old Rust service and preview the affected paths with `ghfs prune --dry-run`.
+Run `ghfs prune` to clear those caches. Both commands keep the saved limit
+and active GitHub cooldowns.

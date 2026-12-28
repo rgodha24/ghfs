@@ -2,7 +2,11 @@ MIT License
 
 Copyright (c) 2026 Rohan Godha
 
-Portions of this software (src/fs/nfs.rs) are adapted from smfs
+Release binaries include the Blood runtime and standard library
+(https://github.com/anomalyco/blood), Copyright (c) 2026 Anomaly,
+licensed under the MIT License.
+
+Portions of the NFS implementation are adapted from smfs
 (https://github.com/supermemoryai/smfs), Copyright (c) Supermemory,
 licensed under the MIT License.
 

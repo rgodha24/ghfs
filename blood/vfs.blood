@@ -1,0 +1,981 @@
+/// Lazy traversal. Mutable names are small, expiring pointers. All directory
+/// pages and data blocks below a resolved name are immutable and evictable.
+namespace bloodfs
+
+pub const BLOCK_BYTES: u64 = 1_048_576
+
+@derive(std.Json)
+priv struct RefValue {
+    at: u64
+    modified: u64
+    sha: str
+    // ls-refs reports the peeled ID but not its type. Old pointers also
+    // lack type information, except for HEAD and explicit branch names.
+    verified: Option<bool> = .None
+}
+
+priv struct Snapshot {
+    sha: str
+    modified: u64
+    // A cold lookup can use its result even if the page is too large to cache.
+    initial: Option<Directory> = .None
+}
+
+priv fn require_network() needs { Runtime } fails { Fault } {
+    if Runtime.offline() != 0 {
+        fail Fault { code: std.os.ENETUNREACH, message: "offline and missing from the cache" }
+    }
+}
+
+priv fn fresh(at: u64, ttl: u64) -> bool needs { Runtime } {
+    let now = Runtime.wall_seconds()
+    now >= at && now - at < ttl
+}
+
+priv fn remember(repo: str) needs { Storage, Runtime } fails { Fault } {
+    let owner = repo.split_once("/") catch { std.NotFound {} => fail missing() }
+    cache_put("owner/${owner.before}", "1")?
+    let _ = first_observed("repo/$repo", Runtime.wall_seconds())?
+}
+
+// A Git tree ID is valid in a directory, but not as a commit selector.
+// Only verified commits can introduce root pages.
+priv fn root_key(repo: str, sha: str) -> str { "root/$repo/$sha" }
+priv fn page_key(repo: str, sha: str) -> str { "tree/$repo/$sha" }
+
+priv fn cached_page(key: str) -> Option<Directory> needs { Storage } fails { Fault } {
+    let .Some(data) = cache_get(key)? else { return .None }
+    let page = Directory { data: move data }
+    let n = page.entry_count() ?? std.u64.MAX
+    if n != std.u64.MAX { return .Some(move page) }
+    cache_remove(key)?
+    .None
+}
+
+// A busy repository can advance on every revalidation. Avoid spending a
+// request and parsing a large, incomplete tree again for each new commit.
+// Only a real truncation extends the hint. Individual subtrees remain usable.
+priv fn recursive_root(repo: str, root: str) -> Option<Tree>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let key = "wide/$repo"
+    if cache_read(key, 0, 32)? is .Some(at) && fresh(std.json.decode_bytes<u64>(at) ?? 0, 3600) {
+        return .None
+    }
+    let result = fetch_recursive(repo, root)?
+    if result.is_none() { cache_put(key, "${Runtime.wall_seconds()}")? }
+    result
+}
+
+// All children of the same commit share the first recursive request. Record
+// truncation so parallel lookups in a huge repository never repeat it.
+priv fn populate(repo: str, root: str, wanted: str, subtree: bool = false) -> Option<Directory>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let marker = "batch/$repo/$root"
+    let slot = acquire(marker)?
+    defer Runtime.release(slot)
+    if cached_page(wanted)? is .Some(hit) { return .Some(move hit) }
+    if cache_get(marker)? is .Some(_) { return .None }
+    let response = try {
+        if subtree { fetch_recursive(repo, root)? } else { recursive_root(repo, root)? }
+    } catch {
+        e => {
+            if e.rest_reserved { return .None }
+            fail e
+        },
+    }
+    let .Some(tree) = response else {
+        cache_put(marker, "large")?
+        return .None
+    }
+    if tree.sha != root { fail bad_page() }
+    let pages = pack_trees(repo, move tree)?
+    if !subtree { pages.keys[0] = root_key(repo, root) }
+    let found = save_trees(move pages, wanted)?
+    cache_put(marker, "complete")?
+    .Some(move found)
+}
+
+priv fn directory_for(node: Node, walking: bool) -> Directory needs { Storage, Http, Runtime } fails { Fault } {
+    let repo = node.repo
+    let sha = node.oid
+    let commit = if node.path.is_empty() { "" } else { node.commit }
+    let key = if commit.is_empty() { root_key(repo, sha) } else { page_key(repo, sha) }
+    if cached_page(key)? is .Some(hit) { return hit }
+    require_network()?
+    if !commit.is_empty() && Runtime.no_rest() == 0 && cache_stats()?.limit >= 16_777_216 {
+        if populate(repo, commit, key)? is .Some(hit) { return hit }
+        if cache_get("batch/$repo/$commit")? is .Some(marker) && std.bytes.eq(marker, "large") {
+            // The full repo was too large. Fetch only the requested subtree.
+            if populate(repo, sha, key, true)? is .Some(hit) { return hit }
+        }
+    }
+    if walking && !commit.is_empty() && Runtime.was_listed(node.parent, scan_snapshot(node)) != 0 &&
+        (Runtime.no_rest() != 0 || cache_retry_at("reserve")? > Runtime.wall_seconds()) &&
+        cache_stats()?.limit >= 16_777_216 {
+        if git_walk(node, key)? is .Some(hit) { return hit }
+    }
+    let slot = acquire(key)?
+    defer Runtime.release(slot)
+    if cached_page(key)? is .Some(hit) { return hit }
+    if cached_ref("absent/$key")? is .Some(miss) && fresh(miss.at, 15) { fail missing() }
+    let tree = fetch_tree(repo, sha, commit.is_empty()) catch {
+        e => {
+            if e.code == std.os.ENOENT { save_pointer("absent/$key", "", 0)? }
+            fail e
+        }
+    }
+    if tree.sha != sha { fail Fault { code: std.os.EIO, message: "directory ID mismatch" } }
+    let page = directory(move tree.entries)?
+    cache_put(key, page.data)?
+    if commit.is_empty() { remember(repo)? }
+    page
+}
+
+priv fn cached_ref(key: str) -> Option<RefValue> needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    locked_ref(key)?
+}
+
+priv fn locked_ref(key: str) -> Option<RefValue> needs { Storage } fails { Fault } {
+    let .Some(bytes) = locked_read(key, 0, MAX_ITEM_BYTES)? else { return .None }
+    let value = std.json.decode_bytes<RefValue>(bytes) catch { std.json.Bad { .. } => return .None }
+    if !value.sha.is_empty() && !object_id(value.sha) { return .None }
+    .Some(move value)
+}
+
+priv fn pointer_json(sha: str, modified: u64, verified: bool = true) -> str needs { Runtime } {
+    let value = RefValue { at: Runtime.wall_seconds(), modified, sha: sha.clone(), verified: .Some(verified) }
+    std.json.encode(value)
+}
+
+priv fn save_pointer(key: str, sha: str, modified: u64, verified: bool = true)
+    needs { Storage, Runtime } fails { Fault } {
+    cache_put(key, pointer_json(sha, modified, verified))?
+}
+
+priv fn known_ref(repo: str, selector: str, key: str) -> Option<RefValue>
+    needs { Storage } fails { Fault } {
+    let prior = cached_ref(key)?
+    if selector != "HEAD" {
+        let entry = if explicit_ref(selector) { catalog_target(repo, selector)? }
+            else { catalog_target(repo, "refs/heads/$selector", "refs/tags/$selector")? }
+        if move entry is .Some((at, sha, fallback, _)) {
+            if prior is .Some(prev) && prev.at > at { return prior }
+            let modified = if prior is .Some(prev) && prev.sha == sha { prev.modified } else { at }
+            let verified = (!fallback && !selector.starts_with("refs/tags/")) ||
+                (prior is .Some(prev) && prev.sha == sha && (prev.verified ?? false))
+            return .Some(RefValue { at, modified, sha: move sha, verified: .Some(verified) })
+        }
+    }
+    prior
+}
+
+priv fn ref_time(commit: str, prior: Option<RefValue>, now: u64) -> u64 {
+    if prior is .Some(prev) {
+        if prev.sha == commit { prev.modified }
+        else if prev.modified >= now && prev.modified < std.u64.MAX { prev.modified + 1 }
+        else { now }
+    } else { now }
+}
+
+priv fn publish_ref(repo: str, selector: str, commit: str, prior: Option<RefValue>, verified: bool = true)
+    -> u64 needs { Storage, Runtime } fails { Fault } {
+    let modified = ref_time(commit, prior, Runtime.wall_seconds())
+    save_pointer("ref/$repo/$selector", commit, modified, verified)?
+    modified
+}
+
+// A small cold root and its discovery records normally share one commit.
+// Existing timestamps are immutable. Publish the pointer last so it cannot
+// lead readers to an unfinished batch if the cache splits a large page.
+priv fn publish_root(repo: str, selector: str, prior: Option<RefValue>, move sha: str,
+    move page: Directory, batch: str) -> Snapshot needs { Storage, Runtime } fails { Fault } {
+    let owner = repo.split_once("/") catch { std.NotFound {} => fail missing() }
+    let now = Runtime.wall_seconds()
+    let modified = ref_time(sha, prior, now)
+    let seen = std.bytes.Bytes.with_capacity(8)
+    seen.push_u64_le(now)
+    let stamp = std.bytes.Bytes.with_capacity(8)
+    stamp.push_u64_le(modified)
+    let keys: Vec<str> = ["repo/$repo", stamp_key(repo, sha), "owner/${owner.before}"]
+    let values: Vec<Vec<u8>> = [seen.into_vec(), stamp.into_vec(), ['1']]
+    if !batch.is_empty() {
+        keys.push("batch/$repo/$sha")
+        values.push(std.bytes.of_str(batch))
+    }
+    let index = values.len()
+    keys.push(root_key(repo, sha))
+    values.push(move page.data)
+    keys.push("ref/$repo/$selector")
+    values.push(std.bytes.of_str(pointer_json(sha, modified)))
+    cache_batch(keys, values, 2)?
+    let root = Directory { data: values.swap_remove(index) ?? fail bad_page() }
+    Snapshot { sha: move sha, modified, initial: .Some(move root) }
+}
+
+// Only repair aliases that already have a separate, stale pointer. Do not
+// create three new cache rows for a single lookup.
+priv fn sync_alias(repo: str, alias: str, sha: str, verified: bool) needs { Storage, Runtime } fails { Fault } {
+    let prior = cached_ref("ref/$repo/$alias")?
+    if prior is .Some(old) && old.sha != sha {
+        let _ = publish_ref(repo, alias, sha, prior, verified)?
+    }
+}
+
+// resolve holds the same repository lock as a full listing. Keep the
+// catalog's original timestamp because only this pair has been refreshed.
+priv fn publish_aliases(repo: str, selector: str, pair: RefTargets) needs { Storage, Runtime } fails { Fault } {
+    let base = ref_base(selector)
+    let branch = "refs/heads/$base"
+    let tag = "refs/tags/$base"
+    if catalog_lookup(repo, branch)? is .Some((_, old_branch)) &&
+        catalog_lookup(repo, tag)? is .Some((_, old_tag)) &&
+        (old_branch != pair.branch || old_tag != pair.tag) && catalog_read(repo)? is .Some(list) {
+        if pair.branch.is_empty() { let _ = list.names.remove(branch) }
+        else { list.names.insert(branch.clone(), pair.branch.clone()) }
+        if pair.tag.is_empty() { let _ = list.names.remove(tag) }
+        else { list.names.insert(tag.clone(), pair.tag.clone()) }
+        catalog_save(repo, list.at, list.names)?
+    }
+    if selector != branch { sync_alias(repo, branch, pair.branch, true)? }
+    if selector != tag { sync_alias(repo, tag, pair.tag, false)? }
+    if selector != base && !reserved_ref(base) {
+        sync_alias(repo, base, select_ref(pair, base), !selects_tag(pair, base))?
+    }
+}
+
+// The unlocked fast path can reuse a proof but cannot start a transfer.
+// Stale fallback must also refuse unverified targets after a network error.
+priv fn ref_snapshot(repo: str, selector: str, prev: RefValue, locked: bool) -> Option<Snapshot>
+    needs { Storage, Runtime, Http } fails { Fault } {
+    let sha = prev.sha.clone()
+    if !(prev.verified ?? (selector == "HEAD" || selector.starts_with("refs/heads/"))) {
+        if locked { sha = pin_locked(repo, sha, selector)?.sha }
+        else {
+            let .Some(hit) = cached_pin(repo, sha, "pin/$repo/$sha")? else { return .None }
+            sha = move hit.sha
+        }
+    }
+    .Some(Snapshot { sha: move sha, modified: prev.modified })
+}
+
+priv fn recent(repo: str, selector: str, key: str, miss_ttl: u64, background: bool, locked: bool = false) -> Option<Snapshot>
+    needs { Storage, Runtime, Http } fails { Fault } {
+    let .Some(prev) = known_ref(repo, selector, key)? else { return .None }
+    if prev.sha.is_empty() {
+        if fresh(prev.at, miss_ttl) { fail missing() }
+        return .None
+    }
+    if Runtime.offline() != 0 || fresh(prev.at, Runtime.ttl()) ||
+        (background && Runtime.enqueue(repo, selector, 0) != 0) {
+        return ref_snapshot(repo, selector, prev, locked)?
+    }
+    .None
+}
+
+@derive(Eq, Copy)
+priv enum Discovery {
+    // The parent of a named ref needs the repository identity only.
+    Probe
+    // An ignore-file lookup at the owner level is also a real repo name.
+    IgnoreProbe
+    // A matching background prediction may only ask Git for HEAD.
+    PredictedIgnore
+    Root
+    // A direct CLI operation can see the entire path before its first call.
+    Nested
+}
+
+priv fn update_ref(repo: str, selector: str, prior: Option<RefValue>, want: Discovery)
+    -> Snapshot needs { Storage, Http, Runtime } fails { Fault } {
+    // One request for a cold default branch. Git ls-refs can revalidate a
+    // cached commit or peel a named tag without spending a REST request.
+    if selector == "HEAD" {
+        if want == .IgnoreProbe {
+            // An earlier root walk, a missing .rgignore and an actual
+            // .ignore lookup from the same FUSE task can overlap the last
+            // two HEAD probes. No tree or REST fallback in the prediction.
+            if (try repo.strip_suffix("/.ignore")) is .Ok(owner) &&
+                Runtime.probe_step(5, owner) != 0 &&
+                (try cache_read("owner/$owner", 0, 0)) is .Ok(.Some(_)) &&
+                (try cache_read("repo/$owner/.gitignore", 0, 0)) is .Ok(.None) {
+                let _ = Runtime.enqueue("$owner/.gitignore", "HEAD", 1)
+            }
+            let target = try {
+                if (try repo.strip_suffix("/.gitignore")) is .Ok(owner) {
+                    let code = Runtime.probe_error(owner, 0)
+                    if code != 0 { fail Fault { code, message: "Git HEAD probe failed" } }
+                }
+                resolve_ref(repo, selector)?
+            } catch {
+                e => {
+                    if e.code == std.os.ENOENT && (try repo.strip_suffix("/.rgignore")) is .Ok(owner) {
+                        let _ = Runtime.probe_step(4, owner)
+                    }
+                    // Missing repositories take the ordinary negative-cache
+                    // path. A paused or unavailable Git service must not hide
+                    // a repository that Trees can serve. Respect both budgets.
+                    if e.code == std.os.ENOENT || e.code == std.os.EINTR || Runtime.no_rest() != 0 ||
+                        cache_retry_at("reserve")? > Runtime.wall_seconds() { fail e }
+                    return load_snapshot(repo, selector, prior, .Root, selector.clone())?
+                }
+            }
+            return load_snapshot(repo, selector, prior, .Probe, move target)?
+        }
+        let target = if prior.is_some() || want == .Probe { resolve_ref(repo, selector)? }
+            else { selector.clone() }
+        return load_snapshot(repo, selector, prior, want, move target)?
+    }
+    let pair = ref_targets(git_refs(repo, selector)?, selector)?
+    let target = select_ref(pair, selector)
+    if target.is_empty() {
+        publish_aliases(repo, selector, pair)?
+        fail missing()
+    }
+    if selects_tag(pair, selector) {
+        target = pin_locked(repo, target)?.sha
+    }
+    // A transient failure fetching a moved target must leave the previous
+    // complete snapshot reachable, including through the catalog and aliases.
+    let snapshot = load_snapshot(repo, selector, prior, want, move target)?
+    publish_aliases(repo, selector, pair)?
+    snapshot
+}
+
+priv fn load_snapshot(repo: str, selector: str, prior: Option<RefValue>, want: Discovery, move target: str)
+    -> Snapshot needs { Storage, Http, Runtime } fails { Fault } {
+    if target != "HEAD" {
+        if want == .Probe { remember(repo)? }
+        if want == .Probe || (prior is .Some(prev) && prev.sha == target) ||
+            cached_directory_count(root_key(repo, target))? is .Some(_) {
+            let modified = publish_ref(repo, selector, target, prior)?
+            return Snapshot { sha: move target, modified }
+        }
+    }
+    // A nested cold CLI read would need both the root and the recursive
+    // page set. Request the set once. A plain root lookup stays shallow.
+    let truncated = false
+    if want == .Nested && Runtime.no_rest() == 0 && cache_stats()?.limit >= 16_777_216 {
+        truncated = true
+        let response = recursive_root(repo, target) catch {
+            e => {
+                if !e.rest_reserved { fail e }
+                truncated = false
+                .None
+            }
+        }
+        if move response is .Some(snapshot) {
+            if object_id(target) && target != snapshot.sha { fail bad_page() }
+            let sha = snapshot.sha.clone()
+            let pages = pack_trees(repo, move snapshot)?
+            let _ = pages.keys.swap_remove(0) ?? fail bad_page()
+            let root = Directory { data: pages.pages.swap_remove(0) ?? fail bad_page() }
+            cache_batch(pages.keys, pages.pages)?
+            return publish_root(repo, selector, prior, move sha, move root, "complete")?
+        }
+    }
+    let tree = fetch_tree(repo, target)?
+    if !object_id(tree.sha) || (object_id(target) && target != tree.sha) {
+        fail Fault { code: std.os.EIO, message: "invalid snapshot ID" }
+    }
+    let page = directory(move tree.entries)?
+    let batch = if truncated { "large" } else { "" }
+    publish_root(repo, selector, prior, move tree.sha, move page, batch)?
+}
+
+// The old time/<repo>/<oid> rows and unversioned root directory pages
+// could also come from tags pointing to a tree. Only stamp a checked commit.
+priv fn stamp_key(repo: str, oid: str) -> str { "time/$repo/commit/$oid" }
+
+priv fn cached_pin(repo: str, oid: str, key: str) -> Option<Snapshot>
+    needs { Storage, Runtime } fails { Fault } {
+    if cache_read(stamp_key(repo, oid), 0, 9)? is .Some(stamp) && stamp.len() == 8 {
+        return .Some(Snapshot { sha: oid.clone(), modified: 0 })
+    }
+    if cached_ref(key)? is .Some(pointer) {
+        if !pointer.sha.is_empty() {
+            return .Some(Snapshot { sha: move pointer.sha, modified: pointer.modified })
+        }
+        if fresh(pointer.at, 15) { fail missing() }
+    }
+    // A cold repo probe, or an annotated tag pin under a different ID,
+    // may already have identified this commit without visiting its files.
+    if (cached_ref("ref/$repo/HEAD")? is .Some(head) && head.sha == oid) ||
+        (cache_read("commit-tree/$repo/$oid", 0, 41)? is .Some(tree) && object_id(std.text.from_utf8(tree) ?? "")) {
+        return .Some(Snapshot { sha: oid.clone(), modified: 0 })
+    }
+    .None
+}
+
+priv fn pin(repo: str, oid: str) -> Snapshot needs { Storage, Http, Runtime } fails { Fault } {
+    let key = "pin/$repo/$oid"
+    if cached_pin(repo, oid, key)? is .Some(hit) { return hit }
+    require_network()?
+    // Named tags and explicit IDs share this lock. Never nest striped locks:
+    // two unrelated keys can map to the same slot.
+    let slot = acquire("refs/$repo")?
+    defer Runtime.release(slot)
+    pin_locked(repo, oid)?
+}
+
+// Reuse the mount's fixed-size scan history. Require three nearby tag
+// misses in the same direction before considering adjacent catalog rows.
+// The caller holds the repository lock, shared with aliases and raw pins.
+priv fn tag_scan(repo: str, selector: str, oid: str) -> bool needs { Storage, Http, Runtime } fails { Fault } {
+    let name = "refs/tags/${ref_base(selector)}"
+    let .Some((at, target, _, row)) = catalog_target(repo, name)? else { return false }
+    if target != oid { return false }
+    let stream = std.enc.hex_str(std.crypto.sha1("tags/$repo/$at"))
+    let history: [u64; 4] = [0, 0, 0, 0]
+    if Runtime.observe(stream, row, row, mut history) == 0 { return false }
+    let step = tag_step(history[0], history[1], row, history[2])
+    if step == 0 || cache_stats()?.limit < 2_097_152 { return false }
+    let paused = "tag-paused/$repo"
+    if cached_ref(paused)? is .Some(hit) && fresh(hit.at, 60) { return false }
+    let ids = adjacent_tags(repo, row, step > 0, TAG_WINDOW)?
+    if ids.len() < 2 || ids[0] != oid { return false }
+    let wants: Vec<str> = [oid.clone()]
+    for i in 1..ids.len() {
+        let id = ids[i]
+        if (try cached_pin(repo, id, "pin/$repo/$id")) is .Ok(.None) { wants.push(id.clone()) }
+    }
+    let verified = fetch_tag_targets(repo, wants) catch {
+        Fault { .. } => {
+            // A refused or oversized group must not hide a valid selection.
+            save_pointer(paused, "", 0)?
+            return false
+        }
+    }
+    if verified.is_empty() { return false }
+    let keys: Vec<str> = []
+    let values: Vec<Vec<u8>> = []
+    let selected: Option<bool> = .None
+    for (id, tree) in verified {
+        if id == oid { selected = .Some(!tree.is_empty()) }
+        if tree.is_empty() {
+            keys.push("pin/$repo/$id")
+            values.push(std.bytes.of_str(pointer_json("", 0)))
+        } else {
+            keys.push("commit-tree/$repo/$id")
+            values.push(std.bytes.of_str(tree))
+        }
+    }
+    cache_batch(keys, values)?
+    // A filtered-out target is unknown. Retry that one in isolation.
+    let .Some(commit) = selected else { return false }
+    let end = if step > 0 { row + ids.len() - 1 } else { row + 1 - ids.len() }
+    let _ = Runtime.observe(stream, row, end, mut history)
+    if !commit { fail missing() }
+    true
+}
+
+priv fn pin_locked(repo: str, oid: str, selector: str = "") -> Snapshot
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let key = "pin/$repo/$oid"
+    if cached_pin(repo, oid, key)? is .Some(hit) { return hit }
+    if !selector.is_empty() && Runtime.mounted() != 0 && tag_scan(repo, selector, oid)? {
+        return Snapshot { sha: oid.clone(), modified: 0 }
+    }
+    let sha = validate_commit(repo, oid) catch {
+        e => {
+            if e.code == std.os.ENOENT { save_pointer(key, "", 0)? }
+            fail e
+        }
+    }
+    save_pointer(key, sha, 0)?
+    remember(repo)?
+    Snapshot { sha: move sha, modified: 0 }
+}
+
+priv fn resolve(repo: str, selector: str, force: bool, background: bool, want: Discovery = .Root) -> Snapshot
+    needs { Storage, Http, Runtime } fails { Fault } {
+    if object_id(selector) { return pin(repo, selector)? }
+    let key = "ref/$repo/$selector"
+    // A search checks the same parent names for every repo under one
+    // owner. Reuse a confirmed absence across commands and remounts for
+    // at most five minutes. Direct CLI access retains the usual 15 s.
+    let miss_ttl = if want == .IgnoreProbe || want == .PredictedIgnore {
+        std.num.max(15, std.num.min(300, Runtime.ttl()))
+    } else { 15 }
+    if !force && recent(repo, selector, key, miss_ttl, background)? is .Some(hit) { return hit }
+    require_network()?
+    let slot = if selector == "HEAD" { acquire(key)? } else { acquire("refs/$repo")? }
+    defer Runtime.release(slot)
+    if !force && recent(repo, selector, key, miss_ttl, false, true)? is .Some(hit) { return hit }
+    let prior = known_ref(repo, selector, key)?
+    let purpose: Discovery = if want == .PredictedIgnore { .Probe } else { want }
+    update_ref(repo, selector, prior, purpose) catch {
+        e => {
+            if want == .PredictedIgnore && e.code != std.os.ENOENT && (try repo.strip_suffix("/.gitignore")) is .Ok(owner) {
+                let _ = Runtime.probe_error(owner, e.code)
+            }
+            if e.code == std.os.ENOENT {
+                let _ = publish_ref(repo, selector, "", prior)?
+            } else if !force && e.code != std.os.EACCES &&
+                prior is .Some(prev) && !prev.sha.is_empty() {
+                // Keep a complete snapshot on transient errors. An explicit
+                // refresh still reports the failure to the user.
+                let .Some(hit) = ref_snapshot(repo, selector, prev, false)? else { fail e }
+                save_pointer(key, hit.sha, hit.modified)?
+                return hit
+            }
+            fail e
+        }
+    }
+}
+
+@export("ghfs_revalidate")
+pub fn revalidate(repo: [u8], selector: [u8], probe: i32) needs { Storage, Http, Runtime } {
+    let name = std.text.from_utf8_slice(repo) catch { std.Malformed { .. } => return }
+    let branch = std.text.from_utf8_slice(selector) catch { std.Malformed { .. } => return }
+    // An empty selector is the full branch and tag listing, as in ls-refs.
+    if branch.is_empty() {
+        let _ = sync_refs(name) catch { Fault { .. } => return }
+        return
+    }
+    let purpose: Discovery = if probe != 0 { .PredictedIgnore } else { .Root }
+    let _ = resolve(name, branch, false, false, purpose) catch { Fault { .. } => return }
+}
+
+pub fn vfs_refresh(path: str) -> str needs { Storage, Http, Runtime } fails { Fault } {
+    let addr = address(path)?
+    if addr.selector.is_empty() || !addr.parts.is_empty() || object_id(addr.selector) {
+        fail invalid("refresh expects a repository and an optional branch or tag")
+    }
+    let snap = resolve(addr.repo, addr.selector, true, false)?
+    let _ = snapshot_time(addr.repo, snap)?
+    move snap.sha
+}
+
+priv struct Found {
+    node: Node
+    listing: Option<Directory> = .None
+}
+
+priv fn descend(mut node: Node, index: u64, move child: Entry) {
+    if !node.path.is_empty() { node.path.push("/") }
+    node.path.push(child.name)
+    node.size = child.size
+    node.mode = child.mode
+    node.ordinal = index
+    node.parent = move node.oid
+    node.oid = move child.oid
+}
+
+// Reopen the incremental BLOB on each parent under one SQLite read
+// transaction. On a miss release the lock before any network requests.
+priv fn walk_cached(mut node: Node, parts: Vec<str>, start: u64, initial: Option<Directory>) -> u64
+    needs { Storage, Runtime } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let first = start
+    if first == 0 {
+        node.modified = locked_observed(stamp_key(node.repo, node.commit), node.modified)?
+        if !parts.is_empty() && initial is .Some(page) {
+            let index = page.position(parts[0])?
+            descend(mut node, index, page.item(index)?)
+            first = 1
+        }
+    }
+    locked_descend(mut node, parts, first)?
+}
+
+priv fn locked_descend(mut node: Node, parts: Vec<str>, first: u64) -> u64 needs { Storage } fails { Fault } {
+    for i in first..parts.len() {
+        if node.mode != DIR_MODE { fail Fault { code: std.os.ENOTDIR, message: "expected a directory" } }
+        let key = if node.path.is_empty() { root_key(node.repo, node.commit) }
+            else { page_key(node.repo, node.oid) }
+        let .Some((index, child)) = locked_child(key, parts[i])? else { return i }
+        descend(mut node, index, move child)
+    }
+    parts.len()
+}
+
+priv fn uncached_parent(node: Node, nested: bool, child: str) -> Directory needs { Storage, Http, Runtime } fails { Fault } {
+    // A catalog, a prior repo probe or a validated pin may have supplied
+    // the commit without a directory. One recursive request still suffices.
+    if nested && node.path.is_empty() && Runtime.offline() == 0 && Runtime.no_rest() == 0 &&
+        cache_stats()?.limit >= 16_777_216 {
+        if populate(node.repo, node.commit, root_key(node.repo, node.commit))? is .Some(tree) { return tree }
+    }
+    // Ripgrep probes .git and ignore files before reading the directory.
+    // Under a recently listed parent, let this first lookup batch Git
+    // metadata just as readdir would. The name still needs a normal lookup.
+    directory_for(node, child == ".git" || ignore_file(child))?
+}
+
+// Trees and ls-refs omit commit dates. Record the first observation once per
+// visited commit, so aliases, catalog refreshes and cold NFS handle recovery
+// agree on mtime. A listing of ref names alone never creates these records.
+priv fn snapshot_time(repo: str, snap: Snapshot) -> u64 needs { Storage, Runtime } fails { Fault } {
+    first_observed(stamp_key(repo, snap.sha), snap.modified)?
+}
+
+priv fn first_observed(key: str, observed: u64) -> u64 needs { Storage, Runtime } fails { Fault } {
+    // A pin and a branch can race in different processes. Decide the value
+    // under one directory lock, without taking another striped fetch lock.
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    locked_observed(key, observed)?
+}
+
+priv fn locked_observed(key: str, modified: u64) -> u64 needs { Storage, Runtime } fails { Fault } {
+    let observed = if modified == 0 { Runtime.wall_seconds() } else { modified }
+    if key.len() > MAX_KEY_BYTES { return observed }
+    if locked_payload(key)? is .Some(size) {
+        if size != 8 { return observed }
+        let data: [u8; 8] = [0; 8]
+        require_db(Storage.read(0, mut data))?
+        return std.bytes.load_u64_le(data, 0)
+    }
+    let data = std.bytes.Bytes.with_capacity(8)
+    data.push_u64_le(observed)
+    let _ = locked_put(key, data.view_of())?
+    observed
+}
+
+// A typical recursive search resolves HEAD, walks the same cached parents
+// and reads a directory for each visited path. Reuse one SQLite read
+// transaction for all of these. Drop the lock before resolving stale names,
+// initializing missing timestamps or fetching evicted pages.
+priv fn cached_head(addr: Address, list: bool) -> Option<Found> needs { Storage, Runtime } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some(head) = locked_ref("ref/${addr.repo}/HEAD")? else { return .None }
+    if head.sha.is_empty() || !(head.verified ?? true) ||
+        (Runtime.offline() == 0 && !fresh(head.at, Runtime.ttl())) { return .None }
+    let .Some(stamp) = locked_read(stamp_key(addr.repo, head.sha), 0, 9)? else { return .None }
+    if stamp.len() != 8 { return .None }
+    let node = Node { repo: addr.repo.clone(), commit: head.sha.clone(), oid: move head.sha,
+        mode: DIR_MODE, size: 0, modified: std.bytes.load_u64_le(stamp, 0) }
+    if locked_descend(mut node, addr.parts, 0)? != addr.parts.len() { return .None }
+    if !list { return .Some(Found { node: move node }) }
+    if node.mode != DIR_MODE { fail Fault { code: std.os.ENOTDIR, message: "expected a directory" } }
+    let .Some(data) = locked_read(page_key(node.repo, node.oid), 0, MAX_ITEM_BYTES)? else { return .None }
+    let page = Directory { data: move data }
+    if !(try page.entry_count()).is_ok() { return .None }
+    .Some(Found { node: move node, listing: .Some(move page) })
+}
+
+priv fn walk(addr: Address, list: bool) -> Found needs { Storage, Http, Runtime } fails { Fault } {
+    if addr.selector == "HEAD" && !addr.parts.is_empty() {
+        if cached_head(addr, list)? is .Some(found) { return found }
+    }
+    // An owner listing can include repos discovered solely through a pin or
+    // catalog. A mounted stat needs just the directory, not a new HEAD tree
+    // for every name. Resolve HEAD on first traversal or explicit CLI stat.
+    // Even an expired negative pointer must go through normal revalidation.
+    let repo_stat = !list && !addr.by_ref && addr.parts.is_empty() && Runtime.mounted() != 0
+    if repo_stat &&
+        cache_read("ref/${addr.repo}/HEAD", 0, 0)? is .None &&
+        cache_read("repo/${addr.repo}", 0, 9)? is .Some(stamp) && stamp.len() == 8 {
+        return Found { node: Node { mode: DIR_MODE, size: 0, modified: std.bytes.load_u64_le(stamp, 0) } }
+    }
+    let nested = addr.parts.len() > 1 || (list && !addr.parts.is_empty())
+    // Ripgrep checks its parent directories. At /OWNER these three names
+    // are repositories, so resolve their HEAD without a speculative tree.
+    let want: Discovery = if repo_stat && (addr.repo.ends_with("/.rgignore") ||
+        addr.repo.ends_with("/.ignore") || addr.repo.ends_with("/.gitignore")) { .IgnoreProbe }
+        else if nested { .Nested } else { .Root }
+    let snap = resolve(addr.repo, addr.selector, false, true, want)?
+    let node = Node { repo: addr.repo.clone(), commit: snap.sha.clone(), oid: move snap.sha,
+        mode: DIR_MODE, size: 0, modified: snap.modified }
+    let i: u64 = 0
+    loop {
+        i = walk_cached(mut node, addr.parts, i, snap.initial)?
+        if i == addr.parts.len() { break }
+        let page = uncached_parent(node, nested, addr.parts[i])?
+        let index = page.position(addr.parts[i])?
+        descend(mut node, index, page.item(index)?)
+        i += 1
+        if i == addr.parts.len() { break }
+    }
+    // A listed ref itself is already known to exist. Only a traversal or
+    // explicit listing should read a tree for each branch in the catalog.
+    if !list { return Found { node: move node } }
+    if node.mode != DIR_MODE { fail Fault { code: std.os.ENOTDIR, message: "expected a directory" } }
+    if node.path.is_empty() && snap.initial.is_some() {
+        return Found { node: move node, listing: move snap.initial }
+    }
+    let page = directory_for(node, true)?
+    Found { node: move node, listing: .Some(move page) }
+}
+
+// Discovery entries can age out while a catalog, a commit's directory or
+// just its validated timestamp remains hot. A by-ref parent lookup must
+// still reach that snapshot without resolving the unrelated default branch.
+priv fn cached_repo(repo: str) -> bool needs { Storage } fails { Fault } {
+    if cache_read("repo/$repo", 0, 0)? is .Some(_) { return true }
+    if !cache_keys("root/$repo/", 1)?.is_empty() || !cache_keys("time/$repo/commit/", 1)?.is_empty() {
+        return true
+    }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    locked_catalog(repo)?.is_some()
+}
+
+pub fn vfs_stat(path: str) -> Node needs { Storage, Http, Runtime } fails { Fault } {
+    let addr = address(path)?
+    if addr.selector.is_empty() {
+        if !addr.repo.is_empty() {
+            if (cached_ref("ref/${addr.repo}/HEAD")? is .Some(known) && known.sha.is_empty()) ||
+                !cached_repo(addr.repo)? {
+                let _ = resolve(addr.repo, "HEAD", false, true, .Probe)?
+            }
+        }
+        return Node { mode: DIR_MODE, size: 0 }
+    }
+    let node = walk(addr, false)?.node
+    node.size = file_length(node)?
+    node
+}
+
+// A direct cat already knows which block it wants. Keep any bytes from
+// length discovery with this reader, even if the cache cannot hold them.
+priv fn vfs_open(path: str, offset: u64, length: u64) -> (Node, Vec<u8>) needs { Storage, Http, Runtime } fails { Fault } {
+    let addr = address(path)?
+    if addr.selector.is_empty() { fail invalid("expected OWNER/REPO") }
+    let node = walk(addr, false)?.node
+    if node.mode == DIR_MODE { fail Fault { code: std.os.EISDIR, message: "is a directory" } }
+    // A zero-length cat still validates the path and file type, but a Git
+    // tree already gives us that information without a per-file request.
+    if length == 0 { return (move node, []) }
+    let (size, initial) = measure_file(node, offset < BLOCK_BYTES)?
+    node.size = size
+    (move node, move initial)
+}
+
+priv fn short_names(list: RefList) -> Vec<str> {
+    let valid: Vec<str> = Vec.with_capacity(list.names.len())
+    for name in list.names.keys_view() {
+        let .Some(short) = display_ref(list.names, name) else { continue }
+        let encoded = ref_component(short)
+        if valid_component(encoded) && (try ref_name(encoded)).is_ok() { valid.push(move encoded) }
+    }
+    valid.sort()
+    valid
+}
+
+// Git may return HTTP 404 directly or advertise no refs and no HEAD. A
+// missing Git endpoint must not replace a working default branch, even if
+// the independent repository marker was already evicted.
+priv fn remember_missing_repo(repo: str) needs { Storage, Runtime } fails { Fault } {
+    if cached_repo(repo)? { return }
+    let key = "ref/$repo/HEAD"
+    if cached_ref(key)? is .Some(head) && !head.sha.is_empty() { return }
+    save_pointer(key, "", 0)?
+}
+
+priv fn check_ref_listing(repo: str) needs { Storage, Runtime } fails { Fault } {
+    if cached_ref("ref/$repo/HEAD")? is .Some(known) && known.sha.is_empty() && fresh(known.at, 15) {
+        fail missing()
+    }
+}
+
+// A catalog is replaced atomically. Read it outside the fetch lock so a
+// slow Git request never blocks another mounted or offline listing.
+priv fn refs(repo: str) -> RefList needs { Storage, Http, Runtime } fails { Fault } {
+    check_ref_listing(repo)?
+    let cold = true
+    if move catalog_read(repo, true)? is .Some(hit) {
+        if Runtime.offline() != 0 || fresh(hit.at, Runtime.ttl()) || Runtime.enqueue(repo, "", 0) != 0 {
+            return hit
+        }
+        cold = false
+    }
+    require_network()?
+    sync_refs(repo, cold)?
+}
+
+// Recheck under the same lock as individual ref updates. A cold reader
+// accepts the catalog another fetch just published, even with a zero TTL.
+priv fn sync_refs(repo: str, cold: bool = false) -> RefList needs { Storage, Http, Runtime } fails { Fault } {
+    let slot = acquire("refs/$repo")?
+    defer Runtime.release(slot)
+    check_ref_listing(repo)?
+    let prior = catalog_read(repo, true)?
+    if prior is .Some(hit) && (cold || fresh(hit.at, Runtime.ttl())) {
+        return (move prior) ?? fail missing()
+    }
+    require_network()?
+    let names = fetch_catalog(repo) catch {
+        e => {
+            if e.code == std.os.ENOENT {
+                remember_missing_repo(repo)?
+            } else if e.code != std.os.EACCES && move prior is .Some(old) {
+                return old
+            }
+            fail e
+        }
+    }
+    if names.is_empty() && cache_get("repo/$repo")? is .None {
+        let _ = resolve_ref(repo, "HEAD") catch {
+            e => {
+                if e.code == std.os.ENOENT { remember_missing_repo(repo)? }
+                fail e
+            }
+        }
+    }
+    let list = RefList { at: Runtime.wall_seconds(), names: move names }
+    remember(repo)?
+    list.generation = catalog_write(repo, list.at, list.names)?
+    list
+}
+
+priv fn virtual_dir(move name: str) -> Entry {
+    Entry { name: move name, mode: DIR_MODE, oid: "", size: 0 }
+}
+
+// A pin or catalog can keep discovery alive after HEAD is deleted. Hide
+// even expired misses until a direct lookup or refresh finds HEAD again.
+// A missing pointer still allows a pin-only repo to appear.
+priv fn discovered_repo(row: [u8]) -> Option<u64> {
+    let end = std.bytes.find_byte(row, 0, row.len, 0)
+    if end + 1 < row.len {
+        let head = std.json.decode_bytes<RefValue>(row[end+1..row.len]) ?? return .Some(end)
+        if head.sha.is_empty() { return .None }
+    }
+    .Some(end)
+}
+
+priv fn repository_keys(prefix: str) -> Vec<str> needs { Storage } fails { Fault } {
+    // Pair "repo/<owner>/<repo>" with "ref/<owner>/<repo>/HEAD" by
+    // indexed key under one read lock. A RefValue fits in 256 bytes.
+    let bound: u64 = 256
+    scan_keys(prefix, 100_000, """
+        SELECT r.key || X'00' || ifnull(substr(p.data,1,$bound), X'')
+        FROM catalog r
+        LEFT JOIN catalog h ON h.key=CAST('ref/' || substr(r.key,6) || '/HEAD' AS BLOB)
+        LEFT JOIN payload p ON p.id=h.id
+        WHERE r.key>=?1 AND r.key<?2 ORDER BY r.key
+    """, MAX_KEY_BYTES + 1 + bound, |row| discovered_repo(row))?
+}
+
+/// Filesystem adapters can decode one listing page at a time. A virtual
+/// directory has no Git page and is listed from the discovery index instead.
+pub fn vfs_page(path: str) -> Option<(Node, Directory)> needs { Storage, Http, Runtime } fails { Fault } {
+    let addr = address(path)?
+    if addr.selector.is_empty() { return .None }
+    let found = walk(addr, true)?
+    let .Some(page) = found.listing else { fail missing() }
+    // A completed directory enumeration is the strongest signal that the
+    // next file reads may come from grep or another sequential search. Keep
+    // this process-local hint out of the persistent cache.
+    Runtime.mark_listed(found.node.oid, found.node.parent, scan_snapshot(found.node),
+        page.entry_count()?, found.node.ordinal)
+    .Some((move found.node, move page))
+}
+
+pub fn vfs_list(path: str) -> Vec<Entry> needs { Storage, Http, Runtime } fails { Fault } {
+    let addr = address(path)?
+    if !addr.selector.is_empty() {
+        let found = walk(addr, true)?
+        let .Some(page) = found.listing else { fail missing() }
+        return page.list()?
+    }
+    let out: Vec<Entry> = []
+    if !addr.repo.is_empty() {
+        for name in short_names(refs(addr.repo)?) { out.push(virtual_dir(name.clone())) }
+        return out
+    }
+    // Discovery shows recently visited names. A valid owner can always be
+    // looked up, regardless of whether it appeared in the last listing.
+    let root = addr.owner.is_empty()
+    if root && !addr.by_ref { out.push(virtual_dir("by-ref")) }
+    let prefix = if root { "owner/" } else { "repo/${addr.owner}/" }
+    let keys = if root { cache_keys(prefix, 100_000)? } else { repository_keys(prefix)? }
+    for key in keys {
+        let name = key.strip_prefix(prefix) ?? ""
+        if valid_component(name) && (addr.by_ref || !root || name != "by-ref") {
+            out.push(virtual_dir(move name))
+        }
+    }
+    out
+}
+
+test "a cached walk stops at an evicted parent and resumes in the same snapshot" {
+    provide { Storage, Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let repo = "o/r"
+        let commit = "0000000000000000000000000000000000000001"
+        let dir = "0000000000000000000000000000000000000002"
+        let leaf = "0000000000000000000000000000000000000003"
+        let root = directory([Entry { name: "src", mode: DIR_MODE, size: 0, oid: dir.clone() }])?
+        let node = Node { repo: repo.clone(), commit: commit.clone(), oid: commit.clone(),
+            modified: 42, mode: DIR_MODE, size: 0 }
+        let parts: Vec<str> = ["src", "lib"]
+        cache_put(root_key(repo, commit), root.data)?
+        assert walk_cached(mut node, parts, 0, .None)? == 1
+        assert node.path == "src" && node.oid == dir && node.parent == commit
+        let child = directory([Entry { name: "lib", mode: 0o100400, size: 9, oid: leaf.clone() }])?
+        cache_put(page_key(repo, dir), child.data)?
+        assert (try walk_cached(mut node, ["src", "missing"], 1, .None)) is
+            .Err(Fault { code, .. }) && code == std.os.ENOENT
+        assert walk_cached(mut node, parts, 1, .None)? == 2
+        assert node.path == "src/lib" && node.oid == leaf && node.parent == dir
+        assert node.commit == commit && node.modified == 42 && node.size == 9 && node.ordinal == 0
+        assert (try walk_cached(mut node, ["src", "lib", "extra"], 2, .None)) is
+            .Err(Fault { code, .. }) && code == std.os.ENOTDIR
+    }
+}
+
+test "the cached HEAD walk needs a fresh verified name, timestamp and complete path" {
+    provide { Storage, Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-head-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "store")
+        assert Runtime.init(store, 7200, 0, 0, 1) == 0
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let addr = address("/o/r/src")?
+        let commit = "0000000000000000000000000000000000000001"
+        let dir = "0000000000000000000000000000000000000002"
+        let leaf = "0000000000000000000000000000000000000003"
+        let root = directory([Entry { name: "src", mode: DIR_MODE, size: 0, oid: dir.clone() }])?
+        let page = directory([Entry { name: "lib", mode: 0o100400, size: 9, oid: leaf.clone() }])?
+        cache_put(root_key(addr.repo, commit), root.data)?
+        save_pointer("ref/o/r/HEAD", commit, 99)?
+        assert cached_head(addr, false)?.is_none()
+        let _ = first_observed(stamp_key(addr.repo, commit), 42)?
+        assert cached_head(addr, false)?.is_some()
+        assert cached_head(addr, true)?.is_none()
+        cache_put(page_key(addr.repo, dir), "bad")?
+        assert cached_head(addr, true)?.is_none()
+        cache_put(page_key(addr.repo, dir), page.data)?
+        let .Some(hit) = cached_head(addr, true)? else { fail missing() }
+        assert hit.node.modified == 42 && hit.node.oid == dir && hit.listing.is_some()
+        let .Some(file) = cached_head(address("/o/r/src/lib")?, false)? else { fail missing() }
+        assert file.node.commit == commit && file.node.oid == leaf && file.node.parent == dir
+        assert (try cached_head(address("/o/r/src/missing")?, false)) is
+            .Err(Fault { code, .. }) && code == std.os.ENOENT
+        save_pointer("ref/o/r/HEAD", commit, 99, false)?
+        assert cached_head(addr, false)?.is_none()
+        save_pointer("ref/o/r/HEAD", commit, 99)?
+        assert Runtime.init(store, 0, 0, 0, 1) == 0
+        assert cached_head(addr, false)?.is_none()
+        assert Runtime.init(store, 0, 1, 0, 1) == 0
+        assert cached_head(addr, false)?.is_some()
+        save_pointer("ref/o/r/HEAD", "", 0)?
+        assert cached_head(addr, false)?.is_none()
+    }
+}
+
+test "only a verified commit can turn a cached directory into an offline pin" {
+    provide { Storage, Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-pin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let repo = "org/project"
+        let oid = "0000000000000000000000000000000000000001"
+        let key = "pin/$repo/$oid"
+        let page = directory([])?
+        cache_put(root_key(repo, oid), page.data)?
+        cache_put("time/$repo/$oid", [42, 0, 0, 0, 0, 0, 0, 0])?
+        cache_put("commit-tree/$repo/$oid", "000000000000000000000000000000000000000z")?
+        assert cached_pin(repo, oid, key)?.is_none()
+        let _ = snapshot_time(repo, Snapshot { sha: oid.clone(), modified: 42 })?
+        assert cached_pin(repo, oid, key)?.is_some()
+    }
+}

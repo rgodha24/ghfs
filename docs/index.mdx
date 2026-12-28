@@ -1,29 +1,26 @@
 ---
 title: ghfs
-description: Mount any public GitHub repo as a read-only local filesystem.
+description: Read GitHub repositories through ordinary filesystem paths.
 ---
 
-Coding agents are really good at reading example code and library source. ghfs puts every public GitHub repo on disk, so `cat`, `rg`, and your agent can read them with no `git clone` step.
+Use `ls`, `cat`, your editor or a search tool on files in a GitHub repository.
+ghfs fetches directory metadata first and downloads file contents on demand.
+The mount is read-only. Its cache evicts older entries automatically.
 
-```bash
-cat /mnt/github/tokio-rs/tokio/README.md
-rg "fn spawn" /mnt/github/tokio-rs/tokio/tokio/src
-ls /mnt/github/by-ref/rust-lang/rust/1.80.0
+```sh
+ghfs mount
 ```
 
-Files are fetched lazily the first time you touch them and cached after that.
+In a second terminal on Linux, try the following paths.
 
-## Quickstart
-
-```bash
-cargo install ghfs --locked
-ghfs service install
-ls /mnt/github/rgodha24/ghfs
+```sh
+ls /mnt/github/octocat/Hello-World
+cat /mnt/github/octocat/Hello-World/README
+ls /mnt/github/by-ref/octocat/Hello-World
 ```
 
-On macOS the mount is at `/tmp/ghfs` instead of `/mnt/github`.
+On macOS the default root is `/tmp/ghfs`. Standalone commands such as
+`ghfs cat octocat/Hello-World/README` use the same cache and work without a mount.
 
-<CardGroup cols={2}>
-  <Card title="Install" icon="download" href="/install">Cargo, Homebrew, Nix, or the shell installer.</Card>
-  <Card title="Usage" icon="folder-tree" href="/usage">Path layout, branches, tags, and commits.</Card>
-</CardGroup>
+[Install the Blood build](/install), [browse repositories and refs](/usage),
+or [configure the cache](/configuration).

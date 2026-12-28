@@ -1,0 +1,80 @@
+/// Only whole small files can use zlib. The immutable tree tells us the
+/// original size. Equal-length rows always contain raw bytes, including
+/// values written before compression, and still support SQLite range reads.
+namespace bloodfs
+
+priv const CODEC_MAX: u64 = 65_536
+priv const CODEC_MIN: u64 = 1_024
+priv const CODEC_BLOCKS: u64 = 64
+
+// Save at least one eighth to justify decoding the file on partial reads.
+priv fn saves_blob_space(raw: u64, packed: u64) -> bool { packed * 8 <= raw * 7 }
+
+// A Git-only listing can reference a complete blob cached through another
+// repository. Recover its length locally even when the measurement row is
+// absent. A first block of a larger file must never become a whole file.
+priv fn stored_file(block: str, oid: str) -> Option<Vec<u8>> needs { Storage } fails { Fault } {
+    let .Some(bytes) = cache_read(block, 0, BLOCK_BYTES + 1)? else { return .None }
+    if bytes.len() > BLOCK_BYTES || bytes.is_empty() { return .None }
+    if blob_oid(bytes) == oid { return .Some(move bytes) }
+    if !saves_blob_space(CODEC_MAX, bytes.len()) { return .None }
+    let options = std.compress.deflate.Options { max_out: CODEC_MAX, max_blocks: CODEC_BLOCKS }
+    let raw = std.compress.deflate.inflate_zlib(bytes, options) ?? return .None
+    if raw.len() < CODEC_MIN || !saves_blob_space(raw.len(), bytes.len()) || blob_oid(raw) != oid { return .None }
+    .Some(move raw)
+}
+
+priv fn encode_blob(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < CODEC_MIN || raw.len() > CODEC_MAX { return .None }
+    let packed = std.compress.deflate.deflate_zlib_level(raw, 1)
+    if !saves_blob_space(raw.len(), packed.len()) { return .None }
+    .Some(move packed)
+}
+
+priv fn store_blob(key: str, file_size: u64, data: [u8]) needs { Storage } fails { Fault } {
+    // A short final block of a larger file must also stay raw.
+    if file_size == data.len() && encode_blob(data) is .Some(packed) {
+        cache_put(key, packed)?
+    } else { cache_put(key, data)? }
+}
+
+// A verified whole object already has an independent zlib stream. Copy
+// only that stream. Drop the pack before entering the cache transaction.
+priv fn encode_batch(move batch: BlobBatch) -> Vec<Vec<u8>> {
+    let blobs = move batch.blobs
+    for i in 0..blobs.len() {
+        if batch.streams[i] is .Some((start, end)) { blobs[i] = batch.pack.slice(start, end) }
+        else if encode_blob(blobs[i]) is .Some(packed) { blobs[i] = move packed }
+    }
+    blobs
+}
+
+// Copy just the requested raw range, or all bytes of a smaller packed row.
+// Release both cache locks before decompression and identity verification.
+priv fn blob_payload(key: str, expected: u64, whole: bool, offset: u64, length: u64)
+    -> Option<(bool, Vec<u8>)> needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some(size) = locked_payload(key)? else { return .None }
+    if size > expected || offset > expected || length > expected - offset { return .None }
+    let packed = size < expected
+    if packed && (!whole || expected > CODEC_MAX) { return .None }
+    let n = if packed { size } else { length }
+    let start = if packed { 0 } else { offset }
+    let bytes = Vec.filled<u8>(n, 0)
+    require_db(Storage.read(start, mut bytes.slice_mut(0, n)))?
+    .Some((packed, move bytes))
+}
+
+/// A malformed or incomplete row is a miss. The normal fetch replaces it.
+/// Never publish a slice of a packed value before checking the whole object.
+priv fn blob_hit(node: Node, key: str, expected: u64, offset: u64, length: u64)
+    -> Option<Vec<u8>> needs { Storage } fails { Fault } {
+    let .Some((packed, data)) = blob_payload(key, expected, node.size == expected, offset, length)?
+        else { return .None }
+    if !packed { return .Some(move data) }
+    let raw = std.compress.deflate.inflate_into_exact(data, expected, CODEC_BLOCKS) ?? return .None
+    if raw.len() != expected || blob_oid(raw) != node.oid { return .None }
+    if length == expected { return .Some(move raw) }
+    .Some(raw.slice(offset, offset + length))
+}

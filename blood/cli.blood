@@ -1,0 +1,230 @@
+namespace bloodfs
+
+pub const HELP: str = """
+ghfs 0.3.0 (Blood)    Read GitHub repositories on demand
+
+  ghfs mount [DIR]                         Mount in the foreground (/mnt/github on Linux, /tmp/ghfs on macOS)
+  ghfs ls [OWNER/REPO[/PATH]] [--ref REF]  List one directory
+  ghfs stat OWNER/REPO[/PATH] [--ref REF]  Inspect metadata without reading contents
+  ghfs cat OWNER/REPO/PATH [--ref REF]     Write file bytes to stdout
+  ghfs refresh OWNER/REPO [--ref REF]      Resolve a branch or tag now
+  ghfs cache                               Show cache usage and limit
+  ghfs cache limit SIZE                    Save a limit, e.g. 50g, and trim to fit
+  ghfs prune [--dry-run]                   Clear all known caches in the configured cache directory
+  ghfs cache prune                         Clear only the current v4 cache
+
+Use --offset N and --length N with cat for a byte range.
+Paths may include /mnt/github or the configured mount root.
+Use --ref topic/x or by-ref/OWNER/REPO/topic%2Fx for a branch containing a slash.
+Use --offline with ls, stat, cat or mount to forbid network requests.
+Use --json with ls, stat, cache or prune for machine-readable output.
+Cache sizes use binary units. The default is 50 GiB.
+Both prune commands keep the limit and GitHub cooldowns. Stop old daemons first.
+"""
+
+@derive(Eq, Show, Copy)
+pub enum Action {
+    Help
+    Version
+    Mount
+    List
+    Stat
+    Cat
+    Refresh
+    Cache
+    Limit
+    Prune
+    PruneAll
+}
+
+pub struct Command {
+    pub action: Action
+    pub path: str = ""
+    pub offset: u64 = 0
+    pub length: u64 = std.u64.MAX
+    pub limit: u64 = 0
+    pub offline: bool = false
+    pub json: bool = false
+    pub dry_run: bool = false
+}
+
+priv fn below_root(input: str, root: str) -> Option<str> {
+    if !root.starts_with("/") { return .None }
+    if input == root { return .Some("") }
+    let path = input.strip_prefix("$root/") ?? return .None
+    .Some(move path)
+}
+
+// Resolve known spellings lexically. A CLI operation must be able to read
+// its cache even if the original mount is offline or no longer exists.
+priv fn relative_path(input: str, mount: str, mac: bool) -> str {
+    let root = mount.strip_suffix("/") ?? mount.clone()
+    if below_root(input, root) is .Some(path) { return path }
+    if mac {
+        // macOS resolves /tmp and /var to their counterparts in /private.
+        let short = root.strip_prefix("/private") ?? root.clone()
+        if short.starts_with("/tmp/") || short.starts_with("/var/") {
+            let alias = if short == root { "/private$root" } else { short }
+            if below_root(input, alias) is .Some(path) { return path }
+        }
+    }
+    if below_root(input, "/mnt/github") is .Some(path) { return path }
+    input.strip_prefix("/") ?? input.clone()
+}
+
+priv fn operand_path(input: str, selector: str, mount: str) -> str fails { Fault } {
+    let raw = relative_path(input, mount, std.os.macos())
+    let clean = raw.strip_suffix("/") ?? raw.clone()
+    if selector.is_empty() { return "/$clean" }
+    let parts = clean.split("/")
+    if parts.len() < 2 || parts[0] == "by-ref" { fail invalid("--ref needs OWNER/REPO") }
+    let path = "/by-ref/${parts[0]}/${parts[1]}/${ref_component(selector)}"
+    for i in 2..parts.len() {
+        path.push("/")
+        path.push(parts[i])
+    }
+    path
+}
+
+priv fn decimal(raw: str) -> u64 fails { Fault } {
+    if raw.is_empty() { fail invalid("missing byte count") }
+    for i in 0..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { fail invalid("expected a nonnegative byte count") }
+    }
+    std.num.parse_u64(raw) catch { _ => fail invalid("byte count is too large") }
+}
+
+pub fn parse_args(args: Vec<str>, mount: str = "") -> Command fails { Fault } {
+    if args.is_empty() { return Command { action: .Help } }
+    let words: Vec<str> = []
+    let branch = ""
+    let offset: Option<u64> = .None
+    let length: Option<u64> = .None
+    let json = false
+    let offline = false
+    let dry_run = false
+    let flags = true
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i]
+        i += 1
+        if !flags || !word.starts_with("-") {
+            words.push(word.clone())
+            continue
+        }
+        match word {
+            "--" => flags = false,
+            "-h" | "--help" => return Command { action: .Help },
+            "-V" | "--version" => return Command { action: .Version },
+            "--offline" if !offline => offline = true,
+            "--dry-run" if !dry_run => dry_run = true,
+            "--json" if !json => json = true,
+            "--ref" | "--offset" | "--length" => {
+                // An omitted ref must never turn --offline into a branch
+                // name and accidentally allow the command to use GitHub.
+                if i == args.len() || args[i].is_empty() || args[i].starts_with("--") {
+                    fail invalid("missing value for $word")
+                }
+                if word == "--ref" && branch.is_empty() { branch = args[i].clone() }
+                else if word == "--offset" && offset.is_none() { offset = .Some(decimal(args[i])?) }
+                else if word == "--length" && length.is_none() { length = .Some(decimal(args[i])?) }
+                else { fail invalid("duplicate option $word") }
+                i += 1
+            },
+            _ => fail invalid("unknown or repeated option $word"),
+        }
+    }
+    if words.is_empty() { fail invalid("missing command") }
+    let n = words.len()
+    let action: Action = match words[0] {
+        "help" if n == 1 => .Help,
+        "mount" if n <= 2 => .Mount,
+        "ls" if n <= 2 => .List,
+        "stat" if n == 2 => .Stat,
+        "cat" if n == 2 => .Cat,
+        "refresh" if n == 2 => .Refresh,
+        "prune" if n == 1 => .PruneAll,
+        "cache" if n == 1 => .Cache,
+        "cache" if n == 2 && words[1] == "prune" => .Prune,
+        "cache" if n == 3 && words[1] == "limit" => .Limit,
+        _ => fail invalid("unknown command or wrong arguments for ${words[0]}"),
+    }
+    let read = action == .List || action == .Stat || action == .Cat
+    if (length.is_some() || offset.is_some()) && action != .Cat {
+        fail invalid("--offset and --length require cat")
+    }
+    if offline && !read && action != .Mount { fail invalid("--offline requires ls, stat, cat or mount") }
+    if dry_run && action != .PruneAll { fail invalid("--dry-run requires prune") }
+    if json && action != .List && action != .Stat && action != .Cache &&
+        action != .Limit && action != .Prune && action != .PruneAll {
+        fail invalid("--json requires ls, stat, cache or prune")
+    }
+    if !branch.is_empty() && !read && action != .Refresh { fail invalid("unexpected --ref") }
+    let cmd = Command { action, offline, json, dry_run, offset: offset ?? 0, length: length ?? std.u64.MAX }
+    if action == .Limit {
+        cmd.limit = parse_size(words[2])?
+        validate_limit(cmd.limit)?
+    }
+    if action == .Mount && n == 2 {
+        if words[1].is_empty() { fail invalid("missing mount path") }
+        if words[1].contains("\0") { fail invalid("mount path must be UTF-8") }
+        cmd.path = words[1].clone()
+    }
+    if read || action == .Refresh {
+        let path = if n == 2 { words[1].clone() } else { "" }
+        cmd.path = operand_path(path, branch, mount)?
+        let addr = address(cmd.path) catch { Fault { .. } => fail invalid("invalid repository path or ref") }
+        if (action == .Cat || action == .Refresh) && addr.selector.is_empty() {
+            fail invalid("expected OWNER/REPO")
+        }
+        if action == .Refresh && (!addr.parts.is_empty() || object_id(addr.selector)) {
+            fail invalid("refresh expects a repository and an optional branch or tag")
+        }
+    }
+    cmd
+}
+
+test "CLI routes branches with slashes and supports binary range reads" {
+    let cmd = parse_args(["--offline", "cat", "Org/Repo/a b", "--ref", "Fix/T", "--length", "9", "--offset", "5"])?
+    assert cmd.path == "/by-ref/Org/Repo/Fix%2FT/a b" && cmd.offline
+    assert cmd.offset == 5 && cmd.length == 9
+    assert parse_args(["ls"])?.path == "/"
+    assert parse_args(["ls", "/org/repo/"])?.path == "/org/repo"
+    assert parse_args(["ls", "/mnt/github"], "/mnt/github")?.path == "/"
+    assert parse_args(["cat", "/mnt/github/owner/repo/f"], "/mnt/github/")?.path == "/owner/repo/f"
+    assert parse_args(["ls", "/tmp/org/r"], "/tmp/o")?.path == "/tmp/org/r"
+    assert parse_args(["ls", "/mnt/github/owner/repo"], "/tmp/ghfs")?.path == "/owner/repo"
+    assert relative_path("/private/tmp/ghfs/org/r/f", "/tmp/ghfs", true) == "org/r/f"
+    assert relative_path("/private/tmp/ghfs/by-ref/o/r/main/f", "/tmp/ghfs/", true) == "by-ref/o/r/main/f"
+    assert relative_path("/tmp/ghfs/by-ref/o/r/main", "/private/tmp/ghfs", true) == "by-ref/o/r/main"
+    assert relative_path("/private/tmp/ghfs2/f", "/tmp/ghfs", true) == "private/tmp/ghfs2/f"
+    assert relative_path("/private/tmp/ghfs/org/r", "/tmp/ghfs", false) == "private/tmp/ghfs/org/r"
+    assert relative_path("mnt/github/file", "/mnt/github", true) == "mnt/github/file"
+    assert parse_args(["cache", "limit", "50g"])?.limit == DEFAULT_MAX_BYTES
+}
+
+test "prune previews all cache generations and cache prune is v4 only" {
+    let cmd = parse_args(["prune", "--dry-run", "--json"])?
+    assert cmd.action == .PruneAll && cmd.dry_run && cmd.json
+    assert parse_args(["prune"])?.action == .PruneAll
+    assert parse_args(["cache", "prune"])?.action == .Prune
+    assert (try parse_args(["prune", "/tmp"])).is_err()
+    assert (try parse_args(["prune", "--dry-run", "--dry-run"])).is_err()
+    assert (try parse_args(["prune", "--ref", "main"])).is_err()
+    assert (try parse_args(["cache", "prune", "--dry-run"])).is_err()
+    assert (try parse_args(["cache", "limit", "20g", "--dry-run"])).is_err()
+}
+
+test "CLI refuses trailing operands, invalid options and ambiguous destructive commands" {
+    assert (try parse_args(["cache", "prune", "org/r"])).is_err()
+    assert (try parse_args(["cache", "limit", "0"])).is_err()
+    assert (try parse_args(["cache", "limit", "10k"])).is_err()
+    assert (try parse_args(["cache", "limit", "17t"])).is_err()
+    assert (try parse_args(["cat", "org/r/f", "--offset", "-1"])).is_err()
+    assert (try parse_args(["ls", "org/r", "--length", "20"])).is_err()
+    assert (try parse_args(["cat", "org/r/f", "--ref"])).is_err()
+    assert (try parse_args(["cat", "org/r/f", "--json"])).is_err()
+    assert (try parse_args(["mount", "--offline", "--offline"])).is_err()
+    assert (try parse_args(["refresh", "org/repo/dir"])).is_err()
+    assert (try parse_args(["refresh", "org/repo", "--ref", "0123456789012345678901234567890123456789"])).is_err()
+}

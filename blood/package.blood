@@ -1,0 +1,16 @@
+Package {
+    name: "bloodfs"
+    version: "0.3.0"
+    toolchain: "0.0.22"
+    entry: "bloodfs.main"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["ghfs_*"]
+        common: Link {
+            c_sources: ["native/store.c", "native/http.c", "native/runtime.c", "native/readers.c", "native/nfs.c"]
+            libs: ["sqlite3", "curl"]
+            c_flags: ["-Wall", "-Wextra"]
+        }
+        linux: Link { c_sources: ["native/fuse.c"], libs: ["fuse3"] }
+    }
+}

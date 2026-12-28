@@ -1,0 +1,192 @@
+/// NFSv3 has 64-byte handles and no close or forget notification. Keep only
+/// recent nodes in RAM. Short paths are self-contained. Longer paths in a
+/// directory share one recovery record in the quota-managed cache.
+namespace bloodfs
+
+priv shareable extern service NfsMemory {
+    fn get(key: [u8], mut buf: [u8]) -> u64 = "ghfs_nfs_get"
+    fn put(key: [u8], data: [u8]) = "ghfs_nfs_put"
+}
+
+priv struct NfsObject {
+    path: str
+    node: Node
+}
+
+priv fn nfs_directory() -> Node { Node { mode: DIR_MODE, size: 0 } }
+priv fn nfs_bad() -> Fault { Fault { code: 10001, message: "invalid NFS handle" } }
+priv fn nfs_stale() -> Fault { Fault { code: 70, message: "expired NFS handle" } }
+
+priv fn nfs_join(parent: str, name: str) -> str {
+    if parent == "/" { "/$name" } else { "$parent/$name" }
+}
+
+priv fn nfs_hot(key: [u8]) -> Option<str> needs { NfsMemory } {
+    let buf: [u8; 1024] = [0; 1024]
+    let n = NfsMemory.get(key, mut buf)
+    if n == 0 || n > 1024 { return .None }
+    try { .Some(std.bytes.to_str(buf[0..n])?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn nfs_record(key: [u8], path: str) needs { Storage, NfsMemory } fails { Fault } {
+    if nfs_hot(key) is .Some(_) { return }
+    cache_put("nfs/${std.enc.hex_str(key)}", path)?
+    NfsMemory.put(key, path)
+}
+
+priv fn nfs_recover(key: [u8], kind: str) -> str needs { Storage, NfsMemory } fails { Fault } {
+    if nfs_hot(key) is .Some(path) { return path }
+    let .Some(data) = cache_get("nfs/${std.enc.hex_str(key)}")? else { fail nfs_stale() }
+    let path = std.bytes.to_str(data) ?? ""
+    let digest = std.hash.blake3("$kind $path")
+    if !path.starts_with("/") || !std.bytes.eq(key, digest[0..16]) { fail nfs_stale() }
+    NfsMemory.put(key, path)
+    path
+}
+
+/// Directory lookups re-evaluate moving refs. Most fit directly in the handle.
+priv fn nfs_dir_handle(path: str, save: bool) -> Vec<u8>
+    needs { Storage, NfsMemory } fails { Fault } {
+    let fh = std.bytes.Bytes.new()
+    if path.len() <= 63 {
+        fh.push_byte(1)
+        fh.push_str(path)
+    } else {
+        let key = std.hash.blake3("dir $path")
+        if save { nfs_record(key[0..16], path)? }
+        fh.push_byte(2)
+        fh.push_bytes(key[0..16])
+    }
+    fh.into_vec()
+}
+
+priv fn nfs_snapshot(node: Node) -> str {
+    let root = "/by-ref/${node.repo}/${node.commit}"
+    if node.path.is_empty() { root } else { "$root/${node.path}" }
+}
+
+priv fn nfs_first_bytes(name: [u8]) -> [u8] from { name } {
+    name[0..std.num.min(31, name.len)]
+}
+
+/// Pin the exact commit. Encoding its raw 20 bytes leaves 43 bytes for a
+/// complete owner/repo/path, so common paths survive even a full cache purge.
+priv fn nfs_file_handle(prefix: str, name: str, node: Node) -> Vec<u8> fails { Fault } {
+    let fh = std.bytes.Bytes.with_capacity(64)
+    if node.repo.len() + node.path.len() <= 42 && object_id(node.commit) {
+        fh.push_byte(5)
+        let _ = fh.push_hex_decoded(node.commit) catch { std.Malformed { .. } => fail nfs_bad() }
+        fh.push_str(node.repo)
+        fh.push_byte('/')
+        fh.push_str(node.path)
+    } else {
+        let key = std.hash.blake3("files $prefix")
+        fh.push_byte(if name.len() <= 47 { 3 } else { 4 })
+        fh.push_bytes(key[0..16])
+        if name.len() <= 47 {
+            fh.push_str(name)
+        } else {
+            // A raw byte prefix narrows cold lookups in the sorted directory.
+            let digest = std.hash.blake3(name)
+            fh.push_bytes(nfs_first_bytes(name))
+            fh.push_bytes(digest[0..16])
+        }
+    }
+    fh.into_vec()
+}
+
+priv fn nfs_remember(fh: [u8], node: Node) needs { NfsMemory } {
+    let id = std.hash.blake3(fh)
+    NfsMemory.put(id[0..16], std.json.encode(node))
+}
+
+priv fn nfs_inline_path(fh: [u8]) -> str fails { Fault } {
+    if fh.len < 26 { fail nfs_bad() }
+    let commit = std.enc.hex_str(fh[1..21])
+    let relative = std.bytes.to_str(fh[21..fh.len]) ?? ""
+    let owner = relative.split_once("/") catch { std.NotFound {} => fail nfs_bad() }
+    let repo = owner.after.split_once("/") catch { std.NotFound {} => fail nfs_bad() }
+    let path = "/by-ref/${owner.before}/${repo.before}/$commit/${repo.after}"
+    if (try address(path)).is_err() { fail nfs_bad() }
+    path
+}
+
+priv fn nfs_long_file(fh: [u8], prefix: str) -> Node
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let .Some((root, page)) = vfs_page(prefix)? else { fail nfs_stale() }
+    let count = page.entry_count()?
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let item = page.item(mid)?
+        if std.bytes.cmp(nfs_first_bytes(item.name), fh[17..48]) is .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    for i in lo..count {
+        let item = page.item(i)?
+        if !std.bytes.eq(nfs_first_bytes(item.name), fh[17..48]) { break }
+        let digest = std.hash.blake3(item.name)
+        if std.bytes.eq(digest[0..16], fh[48..64]) {
+            let node = nfs_child(root, item.name, move item.oid, item.mode, item.size, i)
+            node.size = file_length(node)?
+            return node
+        }
+    }
+    fail nfs_stale()
+}
+
+priv fn nfs_cold_file(fh: [u8]) -> Node
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault } {
+    if fh[0] == 5 { return vfs_stat(nfs_inline_path(fh)?)? }
+    let prefix = nfs_recover(fh[1..17], "files")?
+    if fh[0] == 4 { return nfs_long_file(fh, prefix)? }
+    let name = std.bytes.to_str(fh[17..fh.len]) ?? ""
+    if !valid_file_name(name) { fail nfs_bad() }
+    vfs_stat(nfs_join(prefix, name))?
+}
+
+priv fn nfs_fileid(fh: [u8]) -> u64 {
+    std.num.max(16, std.hash.xxh64(fh, 0x67686673))
+}
+
+// Directory handles follow their paths across ref changes. Check the path's
+// current type without listing its children or measuring a replacement blob.
+// Virtual discovery directories have no snapshot to validate.
+priv fn nfs_check_directory(addr: Address) needs { Storage, Http, Runtime } fails { Fault } {
+    if addr.selector.is_empty() { return }
+    let found = walk(addr, false) catch {
+        e => if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { fail nfs_stale() } else { fail e },
+    }
+    if found.node.mode != DIR_MODE { fail nfs_stale() }
+}
+
+priv fn nfs_resolve(fh: [u8], check_dir: bool = false) -> NfsObject
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault } {
+    if fh.len < 2 || fh.len > 64 { fail nfs_bad() }
+    if fh[0] == 1 || fh[0] == 2 {
+        let path = if fh[0] == 1 {
+            std.bytes.to_str(fh[1..fh.len]) ?? ""
+        } else {
+            if fh.len != 17 { fail nfs_bad() }
+            nfs_recover(fh[1..17], "dir")?
+        }
+        let addr = address(path) catch { _ => fail nfs_bad() }
+        if check_dir { nfs_check_directory(addr)? }
+        return NfsObject { path, node: nfs_directory() }
+    }
+    if fh[0] < 3 || fh[0] > 5 || fh.len < 18 || (fh[0] == 4 && fh.len != 64) {
+        fail nfs_bad()
+    }
+    let id = std.hash.blake3(fh)
+    if nfs_hot(id[0..16]) is .Some(text) {
+        let node = std.json.decode<Node>(text) catch { std.json.Bad { .. } => fail nfs_stale() }
+        return NfsObject { path: "", node }
+    }
+    let node = nfs_cold_file(fh) catch {
+        e => if e.code == std.os.ENOENT { fail nfs_stale() } else { fail e },
+    }
+    if node.mode == DIR_MODE { fail nfs_stale() }
+    NfsMemory.put(id[0..16], std.json.encode(node))
+    NfsObject { path: "", node }
+}

@@ -1,0 +1,158 @@
+/// Fallback for a directory received over Git. Git trees describe the object
+/// but omit its length. A plain listing never probes individual child sizes.
+namespace bloodfs
+
+priv const EMPTY_BLOB: str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+priv fn cached_length(key: str) -> Option<u64> needs { Storage } fails { Fault } {
+    let .Some(data) = cache_read(key, 0, 9)? else { return .None }
+    if data.len() != 8 { return .None }
+    let n = std.bytes.load_u64_le(data, 0)
+    if n == 0 || n > std.i64.MAX.to_u64() { return .None }
+    .Some(n)
+}
+
+// A failed range can be older than the latest measurement. Drop only
+// the exact length used for this request, never the blob or its Git page.
+priv fn discard_length(node: Node) needs { Storage } fails { Fault } {
+    let expected = std.bytes.Bytes.with_capacity(8)
+    expected.push_u64_le(node.size)
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    set_ceiling(current_limit()?)?
+    let _ = query("""
+        DELETE FROM catalog WHERE key=?1
+          AND (SELECT data FROM payload WHERE id=catalog.id)=?2
+    """, "length/${node.oid}", expected.view_of())?
+}
+
+// A CDN path may follow symlinks or conceal a private object. In those
+// cases get a single bounded Git object by ID, keeping its verified bytes
+// for the subsequent READLINK or READ instead of asking for it again.
+priv fn unknown_blob(node: Node) -> Vec<u8> needs { Storage, Http, Runtime } fails { Fault } {
+    if !blob_wants_enabled(node.repo)? {
+        fail Fault { code: std.os.EAGAIN, message: "Git blob requests temporarily unavailable" }
+    }
+    let want = Entry { name: "", mode: node.mode, size: PACK_BYTES, oid: node.oid.clone() }
+    let plan = batch_plan([move want])?
+    let wire = upload_pack(node.repo, plan.post, 2 * PACK_BYTES)?
+    let pack = unframe_pack(wire)?
+    let objects = unpack_objects(pack, .Blobs { count: 1, total: PACK_BYTES })?
+    let object = objects.pop() ?? fail bad_pack()
+    if object.oid != node.oid { fail bad_pack() }
+    object.bytes
+}
+
+priv fn probe_length(node: Node, block: str, read_first: bool) -> (u64, Vec<u8>)
+    needs { Storage, Http, Runtime } fails { Fault } {
+    // file_length holds this blob's lock. Share failed Git fallbacks briefly
+    // with queued readers, including other CLI processes. An oversized or
+    // inaccessible object says nothing about its siblings or another repo.
+    let failed = "length-failed/${node.repo}/${node.oid}"
+    if cache_read(failed, 0, 32)? is .Some(bytes) && fresh(std.json.decode_bytes<u64>(bytes) ?? 0, 5) {
+        let until = cache_retry_at("git")?
+        let now = Runtime.wall_seconds()
+        if until > now { fail limited("git", until, now) }
+        fail Fault { code: std.os.EAGAIN, message: "Git blob size lookup failed recently. Retry in a few seconds." }
+    }
+    if node.mode != LINK_MODE {
+        let path = raw_path(node.repo, node.commit, node.path)
+        // Direct reads of the first block already need bytes. A bounded
+        // GET supplies both these bytes and the length. Plain attributes
+        // and seeks past the first block still use HEAD without a body.
+        let kind = if read_first { RAW_INITIAL } else { RAW_SIZE }
+        let (status, initial, length) = exchange(kind, path, "", 0, 0, if read_first { BLOCK_BYTES } else { 0 })?
+        if status == 200 || (read_first && status == 206) {
+            // The empty Git blob is recognized by ID before probing.
+            if length == 0 { fail Fault { code: std.os.EIO, message: "empty length for a nonempty Git blob" } }
+            if read_first {
+                if initial.len() != std.num.min(length, BLOCK_BYTES) ||
+                    (initial.len() == length && blob_oid(initial) != node.oid) {
+                    fail Fault { code: std.os.EIO, message: "GitHub blob size or ID mismatch" }
+                }
+                store_blob(block, length, initial)?
+            }
+            return (length, move initial)
+        }
+        if status != 401 && status != 403 && status != 404 { fail remote_error(status) }
+    }
+    let bytes = unknown_blob(node) catch {
+        e => {
+            if e.code != std.os.EINTR { cache_put(failed, "${Runtime.wall_seconds()}")? }
+            fail e
+        }
+    }
+    store_blob(block, bytes.len(), bytes)?
+    (bytes.len(), move bytes)
+}
+
+// Git trees survive a REST reserve. Once that reserve expires, replace an
+// unsized page on the first lookup that would otherwise need a raw HEAD.
+// A listing, an offline lookup or a previously measured file costs nothing.
+priv fn restore_sizes(node: Node) -> Option<u64>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    if Runtime.no_rest() != 0 || node.parent.is_empty() { return .None }
+    let name = std.path.file_name(node.path) ?? fail bad_page()
+    let now = Runtime.wall_seconds()
+    if cache_retry_at("reserve")? > now || cache_retry_at("rest")? > now { return .None }
+    let key = if node.parent == node.commit { root_key(node.repo, node.parent) }
+        else { page_key(node.repo, node.parent) }
+    let slot = acquire(key)?
+    defer Runtime.release(slot)
+    let .Some((_, prior)) = cached_child(key, name)? else { return .None }
+    if prior.oid != node.oid || prior.mode != node.mode { fail bad_page() }
+    if prior.size != UNKNOWN_SIZE { return .Some(prior.size) }
+    // A wide tree can permanently exceed the REST response budget. On a
+    // transient failure, let this directory use raw HEAD for one minute
+    // instead of starting the same optional request for every child.
+    let skipped = "unsized/$key"
+    if cache_read(skipped, 0, 32)? is .Some(data) &&
+        (std.json.decode_bytes<u64>(data) ?? 0) > now { return .None }
+    let tree = rest_tree(node.repo, node.parent) catch {
+        e => {
+            // The transport has already recorded any REST pause. Use the
+            // existing Git page just as if the pause preceded this lookup.
+            if e.rest_reserved || (e.code == std.os.EAGAIN && e.retry_at != 0) { return .None }
+            let until = if e.code == std.os.EFBIG { std.u64.MAX }
+                else if e.code == std.os.EIO || e.code == std.os.ETIMEDOUT { Runtime.wall_seconds() + 60 }
+                else { fail e }
+            cache_put(skipped, "$until")?
+            return .None
+        }
+    }
+    if tree.sha != node.parent { fail bad_page() }
+    let page = directory(move tree.entries)?
+    let item = page.item(node.ordinal)?
+    if item.name != name || item.oid != node.oid || item.mode != node.mode { fail bad_page() }
+    cache_put(key, page.data)?
+    .Some(item.size)
+}
+
+/// Preserve regular stat semantics. Only a lookup of an unsized file can
+/// reach the CDN, and matching objects share that result across processes.
+priv fn measure_file(node: Node, read_first: bool) -> (u64, Vec<u8>) needs { Storage, Http, Runtime } fails { Fault } {
+    if node.size != UNKNOWN_SIZE { return (node.size, []) }
+    if node.oid == EMPTY_BLOB { return (0, []) }
+    let key = "length/${node.oid}"
+    if cached_length(key)? is .Some(hit) { return (hit, []) }
+    let block = "blob/${node.oid}/0"
+    if stored_file(block, node.oid)? is .Some(hit) { return (hit.len(), move hit) }
+    require_network()?
+    if restore_sizes(node)? is .Some(hit) { return (hit, []) }
+    let slot = acquire(block)?
+    defer Runtime.release(slot)
+    if cached_length(key)? is .Some(hit) { return (hit, []) }
+    // A reader with sized metadata may have published the whole blob
+    // while we waited. It has no reason to write a separate length row.
+    if stored_file(block, node.oid)? is .Some(hit) { return (hit.len(), move hit) }
+    let (length, bytes) = probe_length(node, block, read_first)?
+    let data = std.bytes.Bytes.with_capacity(8)
+    data.push_u64_le(length)
+    cache_put(key, data.view_of())?
+    (length, move bytes)
+}
+
+priv fn file_length(node: Node) -> u64 needs { Storage, Http, Runtime } fails { Fault } {
+    let (length, _) = measure_file(node, false)?
+    length
+}

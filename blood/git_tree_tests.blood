@@ -1,0 +1,101 @@
+namespace bloodfs
+
+// A complete single-object pack. Tests vary the type, raw tree and
+// expected object ID independently of its zlib and pack checksums.
+priv fn tree_test_pack(kind: u8, raw: [u8]) -> Vec<u8> {
+    let pack = std.bytes.Bytes.new()
+    pack.push_str("PACK")
+    pack.push_u32_be(2)
+    pack.push_u32_be(1)
+    let header = (kind << 4) | (raw.len() & 15).to_u8()
+    let n = raw.len() >> 4
+    while n > 0 {
+        pack.push_byte(header | 128)
+        header = (n & 127).to_u8()
+        n >>= 7
+    }
+    pack.push_byte(header)
+    pack.push_bytes(std.compress.deflate.deflate_zlib(raw))
+    let digest = std.crypto.sha1(pack.view_of())
+    pack.push_bytes(digest)
+    pack.into_vec()
+}
+
+test "a filtered Git tree contains exact modes, binary IDs and deferred file lengths" {
+    let oid = "0000000000000000000000000000000000000001"
+    let id = std.enc.hex_decode_vec(oid)?
+    let raw = std.bytes.Bytes.new()
+    for text in ["40000 folder", "120000 link", "160000 module", "100755 tool", "100644 x y\nλ"] {
+        raw.push_str(text)
+        raw.push_byte(0)
+        raw.push_bytes(id)
+    }
+    let pack = tree_test_pack(2, raw.view_of())
+    let rows = decode_git_tree(pack, packed_oid(2, raw.view_of()))?
+    assert rows.len() == 5 && rows[0].mode == DIR_MODE && rows[0].size == 0
+    assert rows[1].mode == LINK_MODE && rows[1].size == UNKNOWN_SIZE
+    assert rows[2].mode == 0o100400 && rows[2].size == 0
+    assert rows[3].mode == 0o100500 && rows[3].size == UNKNOWN_SIZE
+    assert rows[4].mode == 0o100400 && rows[4].size == UNKNOWN_SIZE
+    assert rows[4].oid == oid && rows[4].name == "x y\nλ"
+    let page = directory(move rows)?
+    assert page.item(3)?.size == UNKNOWN_SIZE
+}
+
+test "a directory pack contains one verified tree and no file bodies" {
+    let empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    let pack = tree_test_pack(2, "")
+    assert decode_git_tree(pack, empty)?.is_empty()
+    assert (try decode_git_tree(pack, blob_oid(""))).is_err()
+    for kind in [1u8, 3u8, 4u8, 6u8, 7u8] {
+        assert (try unpack_objects(tree_test_pack(kind, ""), .Tree)).is_err()
+    }
+    assert (try unpack_objects(two_blobs(3), .Tree)).is_err()
+}
+
+test "only a single Git tree can exceed the per-object limit" {
+    let big = Vec.filled<u8>(PACK_BYTES + 1, 42)
+    assert unpack_objects(tree_test_pack(2, big), .Tree)?[0].bytes.len() == big.len()
+    assert (try unpack_objects(tree_test_pack(1, big), .Commit)).is_err()
+    let blobs = PackPurpose.Blobs { count: 1, total: BATCH_BYTES }
+    assert (try unpack_objects(tree_test_pack(3, big), blobs)).is_err()
+    let oversized = Vec.filled<u8>(TREE_BYTES + 1, 42)
+    let result = try unpack_objects(tree_test_pack(2, oversized), .Tree)
+    assert result is .Err(e) && e.code == std.os.EFBIG
+}
+
+test "a Git tree stops at the same 100000 entries as a directory page" {
+    let data = std.bytes.Bytes.new()
+    let id = Vec.filled<u8>(20, 42)
+    for i in 0..100_000 {
+        data.push_str("100644 file$i\0")
+        data.push_bytes(id)
+    }
+    assert git_entries(data.view_of())?.len() == 100_000
+    data.push_str("100644 extra\0")
+    data.push_bytes(id)
+    let result = try git_entries(data.view_of())
+    assert result is .Err(e) && e.code == std.os.EFBIG
+}
+
+test "binary Git trees reject invalid modes, names and incomplete entries" {
+    let id = Vec.filled<u8>(20, 42)
+    for text in ["040000 folder", "100600 invalid", "100644 ", "100644 .", "100755 ..", "100644 x/y"] {
+        let raw = std.bytes.of_str("$text\0")
+        raw.push_bytes(id)
+        assert (try git_entries(raw)).is_err()
+    }
+    let bad = std.bytes.of_str("100644 x\0")
+    bad.push_bytes(id)
+    for n in 1..bad.len() { assert (try git_entries(bad[0..n])).is_err() }
+    bad[7] = 255
+    assert binary_name(git_entries(bad)?[0].name) == [255]
+    let long = std.bytes.of_str("100644 ")
+    long.push_bytes(Vec.filled<u8>(256, 'x'))
+    long.push(0)
+    long.push_bytes(id)
+    assert (try git_entries(long)).is_err()
+    let zero = std.bytes.of_str("100644 file\0")
+    zero.push_bytes(Vec.filled<u8>(20, 0))
+    assert (try git_entries(zero)).is_err()
+}

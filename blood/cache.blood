@@ -1,0 +1,562 @@
+namespace bloodfs
+
+/// Stage one SQLite row per distinct key before eviction, on a full batch
+/// or on CLI exit. A repeated key keeps its latest sequence. Names remain
+/// valid even when another process prunes and reuses row IDs.
+priv fn flush_reads() needs { Storage } {
+    let count = Storage.stage_hits(HIT_STMT)
+    if count == 0 { return }
+    // Access ordering is a hint. An index split refused at the page limit
+    // must not turn a successful read into a failure or grow this table.
+    defer execute("DELETE FROM temp.hits") ?? ()
+    if count < 0 { return }
+    let limit = current_limit() catch { Fault { .. } => return }
+    set_ceiling(limit) catch { Fault { .. } => return }
+    execute("""
+        UPDATE catalog SET tick = (SELECT max(tick) FROM catalog)
+                                + (SELECT seq FROM temp.hits WHERE key=catalog.key)
+        WHERE key IN (SELECT key FROM temp.hits)
+          AND (tick < (SELECT max(tick) FROM catalog) OR (SELECT count(*) FROM temp.hits) > 1)
+    """) ?? ()
+}
+
+pub fn cache_flush() needs { Storage } {
+    if Storage.lock() != 0 { return }
+    defer Storage.unlock()
+    flush_reads()
+}
+
+pub fn cache_get(key: str) -> Option<Vec<u8>> needs { Storage } fails { Fault } {
+    cache_read(key, 0, MAX_ITEM_BYTES)?
+}
+
+/// Caller holds the storage lock. Open one immutable value for range reads
+/// until the next lookup or unlock. Record a single access for the lookup.
+priv fn locked_payload(key: str) -> Option<u64> needs { Storage } fails { Fault } {
+    if key.len() > MAX_KEY_BYTES { return .None }
+    let found = Storage.payload(LOOKUP_STMT, key, MAX_ITEM_BYTES)
+    require_db(found)?
+    if found == 0 { return .None }
+    // A deep walk revisits the same ref and parents on every lookup. Record
+    // the order in memory and periodically publish even a tiny working set.
+    let seq = Storage.hit(key, std.hash.xxh64(key, 0), MAX_KEY_BYTES)
+    if seq == 0 || seq >= 4096 { flush_reads() }
+    .Some((found - 1).to_u64())
+}
+
+/// Return an owned slice. Even when an item disappears immediately after
+/// this call, the caller's bytes stay valid. No pins or per-open cache state.
+pub fn cache_read(key: str, offset: u64, length: u64) -> Option<Vec<u8>> needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    locked_read(key, offset, length)?
+}
+
+priv fn locked_read(key: str, offset: u64, length: u64) -> Option<Vec<u8>> needs { Storage } fails { Fault } {
+    let .Some(size) = locked_payload(key)? else { return .None }
+    let start = std.num.min(offset, size)
+    let n = std.num.min(length, size - start)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    require_db(Storage.read(start, mut out.slice_mut(0, n)))?
+    .Some(move out)
+}
+
+priv fn store_item(key: str, value: [u8]) needs { Storage } fails { Fault } {
+    require_db(Storage.write(CATALOG_STMT, key, value))?
+    require_db(Storage.write(PAYLOAD_STMT, key, value))?
+}
+
+@derive(Copy, Eq)
+priv enum Eviction {
+    Insert
+    Batch
+    Shrink
+    Prune
+}
+
+// Moving one internal page may rewrite the pointer maps for hundreds of
+// children. Stop at 24 MiB, leaving 8 MiB for the final step and commit.
+priv const VACUUM_STOP: u64 = 24 * 1_048_576
+
+priv fn vacuum_step(wanted: u64) needs { Storage } fails { Fault } {
+    let pages = std.num.min(4096, (wanted + PAGE_BYTES - 1) / PAGE_BYTES)
+    require_db(Storage.vacuum(pages, VACUUM_STOP))?
+}
+
+/// Explicit maintenance can amortize a sync over more small items. Watch
+/// the journal as well as payload bytes when keys are scattered across
+/// many leaves. The oldest index makes each selection O(log n).
+priv fn evict_batch(wanted: u64, keep: u64, kind: Eviction) -> u64 needs { Storage } fails { Fault } {
+    execute("BEGIN IMMEDIATE")?
+    let maintenance = kind == .Shrink || kind == .Prune
+    let rows: u64 = if maintenance { 512 } else { 64 }
+    let bytes_limit: u64 = match kind {
+        .Prune => MAX_ITEM_BYTES,
+        .Shrink => 4_194_304,
+        _ => 2_097_152,
+    }
+    // A half-full leaf can release much more space than its last value.
+    // Stop a batch retry as soon as enough whole pages have become reusable.
+    let goal = if kind == .Batch || kind == .Shrink {
+        scalar("PRAGMA freelist_count")? + (wanted + PAGE_BYTES - 1) / PAGE_BYTES
+    } else { 0 }
+    let freed: u64 = 0
+    for _ in 0..rows {
+        let bytes = Storage.scalar(EVICT_STMT, keep)
+        if bytes < 0 { fail Fault { code: (-bytes).to_i32(), message: "cache eviction failed" } }
+        if bytes == 0 { break }
+        freed += bytes.to_u64()
+        if freed >= wanted || freed >= bytes_limit { break }
+        if maintenance {
+            let journal = Storage.journal_bytes()
+            if journal < 0 { fail Fault { code: std.os.EIO, message: "could not measure cache journal" } }
+            if journal >= 8_388_608 { break }
+        }
+        if goal != 0 && scalar("PRAGMA freelist_count")? >= goal { break }
+    }
+    // Reclaim in the same transaction as the deletes. compact() finishes
+    // any excess in bounded transactions before publishing the new limit.
+    if kind == .Shrink && scalar("PRAGMA freelist_count")? != 0 && scalar("SELECT entries FROM policy WHERE id=1")? > 0 {
+        vacuum_step(wanted)?
+    }
+    execute("COMMIT")?
+    freed
+}
+
+/// Eviction frees pages for immediate reuse. Explicit removal, prune and
+/// shrink also give the underlying blocks back to the host in bounded steps.
+priv fn compact(target: u64 = 0) needs { Storage } fails { Fault } {
+    // With no live entries, only the schema and policy pages remain.
+    // SQLite can discard the entire free tail on commit. Incremental
+    // vacuum would search a potentially huge free list for every page.
+    // Never do this with live payloads, moving those in one transaction
+    // could exceed the journal budget.
+    if scalar("PRAGMA freelist_count")? > 512 && scalar("SELECT entries FROM policy WHERE id=1")? == 0 {
+        execute("PRAGMA auto_vacuum=FULL; PRAGMA auto_vacuum=INCREMENTAL")?
+    }
+    while scalar("PRAGMA freelist_count")? > 0 {
+        // A previous interrupted prune can leave a huge free list. Resizing
+        // only needs the requested space back. Keep any extra pages reusable.
+        let bytes = file_bytes()?
+        if bytes <= target { return }
+        vacuum_step(bytes - target)?
+    }
+}
+
+priv fn free_bytes(pages: u64) -> u64 needs { Storage } fails { Fault } {
+    (pages + scalar("PRAGMA freelist_count")? - scalar("PRAGMA page_count")?) * PAGE_BYTES
+}
+
+/// A large write can displace many small items. Recheck free pages between
+/// bounded batches rather than retrying an entire BLOB insert after each one.
+priv fn make_room(pages: u64, keep: u64, size: u64) -> bool needs { Storage } fails { Fault } {
+    let prior = scalar("SELECT size FROM catalog WHERE id=$keep")?
+    let wanted = if size > prior { size - prior } else { 0 }
+    let progress = false
+    loop {
+        let free = free_bytes(pages)?
+        // An ENOSPC far below the page ceiling is a host filesystem error.
+        if !progress && free > wanted + 8 * PAGE_BYTES { return false }
+        if progress && free >= wanted { return true }
+        let missing = if wanted > free { wanted - free } else { 1 }
+        if evict_batch(missing, keep, .Insert)? == 0 { return progress }
+        if missing < PAGE_BYTES { return true }
+        progress = true
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Admission {
+    Replace
+    IfAbsent
+    BufferIfFull
+}
+
+pub fn cache_put(key: str, value: [u8], policy: Admission = .Replace) needs { Storage } fails { Fault } {
+    if key.len() > MAX_KEY_BYTES { return }
+    if value.len() > MAX_ITEM_BYTES {
+        if policy != .IfAbsent { cache_remove(key)? }
+        return
+    }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    if policy == .IfAbsent && catalog_id(key)? != 0 { return }
+    if !locked_put(key, value)? && policy == .BufferIfFull { Storage.buffer(key, value) }
+}
+
+// Caller has checked both lengths and holds the exclusive storage lock.
+// Return false if the value could not be admitted within the saved quota.
+priv fn locked_put(key: str, value: [u8]) -> bool needs { Storage } fails { Fault } {
+    flush_reads()
+    let quota = current_limit()?
+    set_ceiling(quota)?
+    let pages = data_pages(quota)
+    if !can_fit(pages, key.len(), value.len()) {
+        let _ = query("DELETE FROM catalog WHERE key=?1", key, "")?
+        return false
+    }
+    let keep: u64 = 0
+    loop {
+        let stored = try {
+            execute("BEGIN IMMEDIATE")?
+            // REPLACE can allocate the new overflow pages before retiring
+            // the old ones. Reuse them in the same transaction on retry.
+            if keep != 0 { execute("DELETE FROM payload WHERE id=$keep")? }
+            store_item(key, value)?
+            execute("COMMIT")?
+            true
+        } catch {
+            e => {
+                if e.code != std.os.ENOSPC { fail e }
+                // SQLITE_FULL can roll back the whole transaction itself.
+                execute("ROLLBACK") ?? ()
+                false
+            },
+        }
+        if stored { return true }
+        if keep == 0 {
+            keep = catalog_id(key)?
+            if keep != 0 { continue }
+        }
+        if !make_room(pages, keep, value.len())? { return false }
+    }
+}
+
+// Called only after a full transaction rolled back. The prefix already fit.
+// Charge only missing rows in the remaining suffix, using the same units as
+// evict_batch. Split the batch if it cannot fit in an empty cache.
+priv fn batch_room(keys: Vec<str>, values: Vec<Vec<u8>>, first: u64, failed: u64, end: u64,
+    pages: u64) -> bool needs { Storage } fails { Fault } {
+    let blocked: u64 = 0
+    let tail: u64 = 0
+    let total: u64 = 0
+    let row: [u64; 2] = [0, 0]
+    let seen = Map.with_capacity<str, bool>(end - first)
+    for i in first..end {
+        let size = values[i].len()
+        if !can_fit(pages, keys[i].len(), size) || seen.contains(keys[i]) { return false }
+        seen.insert(keys[i].clone(), true)
+        let bytes = keys[i].len() + size + 1
+        total += bytes
+        if i < failed { continue }
+        let found = Storage.step(LOOKUP_STMT, keys[i], mut row)
+        require_db(found)?
+        // A shrinking replacement may itself make room for later keys.
+        // Split here before evicting unrelated rows on their behalf.
+        if found > 0 && row[1] > size { return false }
+        if found > 0 { continue }
+        if i == failed { blocked = bytes } else { tail += bytes }
+    }
+    // Account for partially filled leaves before treating ENOSPC far below
+    // the page ceiling as a host filesystem error.
+    let free = free_bytes(pages)?
+    if blocked + tail == 0 || !can_fit(pages, 0, total) || free > 2 * total + 8 * PAGE_BYTES { return false }
+    // The failed row might have needed only one more page. The untouched
+    // suffix needs all its space even when leaf fragmentation hid the cost.
+    let missing = if free < total { total - free } else { 1 }
+    evict_batch(std.num.clamp(missing, tail, tail + blocked), 0, .Batch)? > 0
+}
+
+/// Small metadata sets share one journal. Limit both new and displaced
+/// values to keep rollback work bounded on replacement as well as insertion.
+priv fn store_batch(keys: Vec<str>, values: Vec<Vec<u8>>, first: u64, end: u64, initialize: u64)
+    -> bool needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    flush_reads()
+    let limit = current_limit()?
+    set_ceiling(limit)?
+    let row: [u64; 2] = [0, 0]
+    let retries: u64 = 0
+    loop {
+        execute("BEGIN IMMEDIATE")?
+        let displaced: u64 = 0
+        let failed = end
+        for i in first..end {
+            let found = Storage.step(LOOKUP_STMT, keys[i], mut row)
+            require_db(found)?
+            if found > 0 && i < initialize { continue }
+            if found > 0 { displaced += row[1] }
+            // Unlock rolls back a transaction left in flight on an early exit.
+            if displaced > MAX_ITEM_BYTES { return false }
+            store_item(keys[i], values[i]) catch {
+                e => {
+                    if e.code != std.os.ENOSPC { fail e }
+                    failed = i
+                    break
+                }
+            }
+        }
+        if failed == end { execute("COMMIT")?; return true }
+        // Keep the directory lock across bounded eviction and retry. SQLite
+        // may already have rolled back the transaction on SQLITE_FULL.
+        if retries == 4 { return false }
+        execute("ROLLBACK") ?? ()
+        if !batch_room(keys, values, first, failed, end, data_pages(limit))? { return false }
+        retries += 1
+    }
+}
+
+// The first 'initialize' keys are written only if absent, including when
+// quota pressure splits the batch. This preserves first-observation times
+// across aliases without requiring a read followed by a separate commit.
+pub fn cache_batch(keys: Vec<str>, values: Vec<Vec<u8>>, initialize: u64 = 0) needs { Storage } fails { Fault } {
+    if keys.len() != values.len() || initialize > keys.len() {
+        fail Fault { code: std.os.EINVAL, message: "cache batch length mismatch" }
+    }
+    // A large Git response can feed several small SQLite transactions.
+    // Borrow subranges so splitting a batch never copies the file bodies.
+    let first: u64 = 0
+    let width: u64 = 128
+    while first < keys.len() {
+        let end = first
+        let bytes: u64 = 0
+        while end < keys.len() && end - first < width {
+            let n = values[end].len()
+            if n > 1_048_576 - bytes || keys[end].len() > MAX_KEY_BYTES { break }
+            bytes += n
+            end += 1
+        }
+        // Halve a group that could not fit, down to the ordinary per-key
+        // policy. Grow back after success so one large item cannot turn the
+        // rest of a long listing into individual writes.
+        if end <= first + 1 {
+            cache_put(keys[first], values[first], if first < initialize { .IfAbsent } else { .Replace })?
+            end = first + 1
+        } else {
+            let stored = store_batch(keys, values, first, end, initialize) catch {
+                e => if e.code == std.os.ENOSPC { false } else { fail e },
+            }
+            if !stored {
+                width = (end - first) / 2
+                continue
+            }
+        }
+        width = std.num.min(128, width * 2)
+        first = end
+    }
+}
+
+pub fn cache_remove(key: str) needs { Storage } fails { Fault } {
+    if key.len() > MAX_KEY_BYTES { return }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    set_ceiling(current_limit()?)?
+    let _ = query("DELETE FROM catalog WHERE key=?1", key, "")?
+    compact()?
+}
+
+priv fn validate_limit(bytes: u64) fails { Fault } {
+    if bytes < MIN_CACHE_BYTES || bytes > MAX_CACHE_BYTES {
+        fail Fault { code: std.os.EINVAL, message: "cache limit must be between 64KiB and 16TiB" }
+    }
+}
+
+pub fn cache_limit(bytes: u64) needs { Storage } fails { Fault } {
+    validate_limit(bytes)?
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    flush_reads()
+    set_ceiling(current_limit()?)?
+    trim_vacuum_tail()?
+    recycle_journal()?
+    let target = data_pages(bytes) * PAGE_BYTES
+    if file_bytes()? > target { compact(target)? }
+    while file_bytes()? > target {
+        if evict_batch(file_bytes()? - target, 0, .Shrink)? == 0 {
+            fail Fault { code: std.os.ENOSPC, message: "cache metadata exceeds requested size" }
+        }
+        compact(target)?
+    }
+    // Only publish a smaller limit once the physical file fits. A crash
+    // during the shrink leaves the prior limit valid and fewer cached rows.
+    set_ceiling(bytes)?
+    execute("UPDATE policy SET quota=$bytes WHERE id=1")?
+}
+
+pub fn cache_prune() needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    set_ceiling(current_limit()?)?
+    let _ = Storage.stage_hits(HIT_STMT)
+    execute("DELETE FROM temp.hits")?
+    while evict_batch(MAX_ITEM_BYTES, 0, .Prune)? != 0 {}
+    compact()?
+    trim_vacuum_tail()?
+    recycle_journal()?
+}
+
+test "a shared read snapshot can seek past empty values, misses and a recency flush" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-cache-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let keys: Vec<str> = ["empty"]
+        let values: Vec<Vec<u8>> = [[]]
+        for i in 0..256u64 {
+            keys.push("row/$i")
+            values.push([i.to_u8()])
+        }
+        cache_batch(keys, values)?
+        require_db(Storage.lock())?
+        defer Storage.unlock()
+        // Repeated lookups of the same ancestor should not force a write.
+        for _ in 0..512u64 { assert locked_payload("empty")? == .Some(0) }
+        assert scalar("SELECT count(*) FROM temp.hits")? == 0
+        assert Storage.stage_hits(HIT_STMT) == 1
+        assert scalar("SELECT max(seq) FROM temp.hits")? == 512
+        execute("DELETE FROM temp.hits")?
+        assert locked_payload("missing")? is .None
+        let byte: [u8; 1] = [0]
+        for i in 0..256u64 {
+            assert locked_payload("row/$i")? == .Some(1)
+            require_db(Storage.read(0, mut byte))?
+            assert byte[0] == i.to_u8()
+        }
+        assert Storage.stage_hits(HIT_STMT) == 0
+        assert scalar("SELECT count(*) FROM temp.hits")? == 0
+        assert locked_payload("empty")? == .Some(0)
+    }
+}
+
+test "hit batches compare full keys, preserve last access order and bound long names" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-cache-hits")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        cache_batch(["a", "b"], [[1], [2]])?
+        require_db(Storage.lock())?
+        defer Storage.unlock()
+        // Force one hash collision and revisit the first entry last.
+        assert Storage.hit("a", 0, MAX_KEY_BYTES) == 1
+        assert Storage.hit("b", 0, MAX_KEY_BYTES) == 2
+        assert Storage.hit("a", 0, MAX_KEY_BYTES) == 3
+        flush_reads()
+        assert query("SELECT tick FROM catalog WHERE key=?1", "a", "")? >
+            query("SELECT tick FROM catalog WHERE key=?1", "b", "")?
+
+        let prefix = std.text.from_utf8(Vec.filled<u8>(MAX_KEY_BYTES - 2, 'x'))?
+        for i in 0..256u64 {
+            let key = "${prefix}${std.enc.hex_str([i.to_u8()])}"
+            let seq = Storage.hit(key, 0, MAX_KEY_BYTES)
+            assert (seq == 0) == (i == 255)
+        }
+        assert Storage.stage_hits(HIT_STMT) == 256
+        assert scalar("SELECT count(*) FROM temp.hits")? == 256
+        execute("DELETE FROM temp.hits")?
+    }
+}
+
+test "opening another cache publishes pending hits only to their original database" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-cache-switch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = std.path.join(tmp.path(), "first.db")
+        let other = std.path.join(tmp.path(), "other.db")
+        for path in [other.clone(), first.clone()] {
+            cache_open(path)?
+            cache_batch(["a", "b"], [[1], [2]])?
+        }
+        assert cache_get("a")? == .Some([1])
+        for path in [other.clone(), first.clone()] {
+            cache_open(path)?
+            cache_flush()
+            require_db(Storage.lock())?
+            defer Storage.unlock()
+            let a = query("SELECT tick FROM catalog WHERE key=?1", "a", "")?
+            let b = query("SELECT tick FROM catalog WHERE key=?1", "b", "")?
+            assert (a > b) == (path == first)
+        }
+    }
+}
+
+test "only initialize missing keys, including a batch split at a large page" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-cache-init")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        cache_put("one", "old")?
+        cache_batch(["one", "two", "three"], [[1], [2], [3]], 2)?
+        assert cache_get("one")? == .Some(std.bytes.of_str("old"))
+        assert cache_get("two")? == .Some([2])
+        cache_batch(["two", "large", "three"], [[4], Vec.filled<u8>(1_048_576, 42), [5]], 2)?
+        assert cache_get("two")? == .Some([2])
+        assert cache_read("large", 1_048_575, 1)? == .Some([42])
+        assert cache_get("three")? == .Some([5])
+        assert (try cache_batch(["one"], [[1]], 2)).is_err()
+    }
+}
+
+test "cache storage is durable, indexed, and quota bounded" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-cache-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        let empty = cache_stats()?
+        assert empty.limit == DEFAULT_MAX_BYTES && empty.entries == 0
+        assert cache_get("missing")? is .None
+        cache_batch(["r/a/one", "r/a/two"], [[0, 1, 2, 0, 255], std.bytes.of_str("two")])?
+        assert (try cache_batch(["missing"], [])).is_err()
+        cache_put("r/b/one", "")?
+        assert cache_keys("r/a/", 1)? == ["r/a/one"]
+        assert cache_keys("r/a/", 4)? == ["r/a/one", "r/a/two"]
+        assert cache_keys("r/b/", 0)?.is_empty()
+        assert cache_get("r/b/one")? == .Some([])
+        assert cache_read("r/a/one", 1, 3)? == .Some([1, 2, 0])
+        assert cache_read("r/a/one", 3, std.u64.MAX)? == .Some([0, 255])
+        assert cache_read("r/a/one", std.u64.MAX, 1)? == .Some([])
+        cache_put("r/a/two", "updated")?
+        assert cache_stats()?.entries == 3
+        cache_remove("r/b/one")?
+        cache_remove("r/b/one")?
+        assert cache_stats()?.entries == 2
+        cache_limit(262_144)?
+        cache_open(path)?
+        assert cache_stats()?.limit == 262_144
+        assert cache_get("r/a/two")? == .Some(std.bytes.of_str("updated"))
+        cache_prune()?
+        let medium: Vec<u8> = Vec.filled(40_000, 42)
+        cache_put("hot", medium.view_of())?
+        cache_put("cold", medium.view_of())?
+        assert cache_get("hot")? is .Some(_)
+        cache_put("new", medium.view_of())?
+        assert cache_get("hot")? is .Some(_)
+        assert cache_get("new")? is .Some(_)
+        assert cache_get("cold")? is .None
+        // A repeated key consumes one slot and keeps the last value.
+        let updated: Vec<u8> = Vec.filled(40_000, 43)
+        cache_batch(["repeat", "repeat"], [medium.clone(), updated.clone()])?
+        assert cache_get("repeat")? == .Some(move updated)
+        assert cache_get("new")? is .Some(_)
+        let large: Vec<u8> = Vec.filled(262_145, 1)
+        cache_put("huge", large.view_of())?
+        assert cache_get("huge")? is .None
+        assert cache_stats()?.entries == 2
+        cache_limit(MIN_CACHE_BYTES)?
+        assert cache_stats()?.used <= MIN_CACHE_BYTES
+        assert cache_stats()?.entries == 0
+        cache_batch(["too-large", "small"], [medium.clone(), std.bytes.of_str("fits")])?
+        let long_key: Vec<u8> = Vec.filled(1200, 'x')
+        cache_put(std.text.from_utf8(long_key)?, "too long for this index")?
+        cache_put("cannot-fit", medium.view_of())?
+        assert cache_get("small")? == .Some(std.bytes.of_str("fits"))
+        assert cache_stats()?.entries == 1
+        cache_prune()?
+        cache_open(path)?
+        assert cache_stats()?.limit == MIN_CACHE_BYTES
+        assert cache_stats()?.entries == 0
+        // Simulate a kill after SQLite committed a vacuum but before it
+        // finished truncating the physical file.
+        cache_open(std.path.join(tmp.path(), "other.db"))?
+        let image = std.sys.Fs.read(path)?
+        let original_size = image.len()
+        for _ in 0..4096u64 { image.push(0) }
+        std.sys.Fs.write(path, image)?
+        cache_open(path)?
+        assert cache_stats()?.used == original_size
+        assert std.sys.Fs.read(path)?.len() == original_size
+        assert (try cache_limit(1)).is_err()
+        assert cache_stats()?.limit == MIN_CACHE_BYTES
+    }
+}

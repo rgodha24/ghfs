@@ -1,24 +1,112 @@
 ---
 title: Configuration
-description: Environment variables read by the daemon.
+description: Set the cache limit, choose a mount point and manage GitHub traffic.
 ---
 
-| Variable | Default |
-| --- | --- |
-| `GHFS_MOUNT_POINT` | `/mnt/github` (Linux), `/tmp/ghfs` (macOS) |
-| `GHFS_CACHE_DIR` | `~/.cache/ghfs` (Linux), `~/Library/Caches/ghfs` (macOS) |
-| `GHFS_SOCKET` | `$XDG_RUNTIME_DIR/ghfs.sock`, else `/tmp/ghfs-$UID.sock` |
-| `GHFS_GIT_BASE_URL` | `https://github.com` |
+## Disk budget
 
-Set `GHFS_SOCKET` for CLI commands too, so they can find a daemon started with a custom socket.
+The Blood mount and direct commands use the same database. A new cache has a
+**50 GiB** ceiling. Save a different limit once, from the same user and cache directory
+as the mount.
 
-## A scratch daemon
-
-To try a mount without touching the installed service:
-
-```bash
-GHFS_MOUNT_POINT=/tmp/ghfs-e2e/mnt \
-GHFS_CACHE_DIR=/tmp/ghfs-e2e/cache \
-GHFS_SOCKET=/tmp/ghfs-e2e/ghfs.sock \
-ghfs daemon
+```sh
+ghfs cache
+ghfs cache limit 20g
+ghfs cache --json
 ```
+
+`20g` means 20 GiB. You can also use bytes or an integer with `k`, `m`, `g`,
+`t`, `KiB`, `MiB`, `GiB` or `TiB`. Accepted limits range from 64 KiB through
+16 TiB. Values are case insensitive. The ceiling survives restarts. A running
+mount picks up changes on its next write.
+
+Older entries are evicted automatically. Lowering the limit trims the database
+before saving the smaller ceiling. A block too large to fit can still be read
+online. When a 1 MiB block cannot fit on disk, the mount can share up to four
+such blocks in memory between kernel reads. Very small limits can still force
+repeated downloads. Run `ghfs cache prune` to clear the current cache.
+Use `ghfs prune --dry-run` to preview all recognized caches, including older
+versions, and `ghfs prune` to clear them. Stop any older daemon first. The
+limit and active GitHub pauses survive either command.
+
+`used_bytes` is the size of the SQLite database, including space reserved for
+reuse after eviction. `limit_bytes` includes headroom for a temporary rollback
+journal, up to 32 MiB. Filesystem metadata and allocation rounding can vary by
+host. Only the `v4` store belongs to this budget. Existing `v2` and `v3`
+data remains on disk until [explicit cleanup](/install#reclaim-disk-space).
+
+## Environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GHFS_MOUNT_POINT` | `/mnt/github` on Linux, `/tmp/ghfs` on macOS | Mount root. An explicit directory on `ghfs mount` takes precedence. |
+| `GHFS_CACHE_DIR` | See below | Parent of the private `v4` cache. Set it for the mount and any direct commands using that cache. |
+| `GHFS_HEAD_TTL` | `300` | Seconds to keep a branch, tag or ref listing fresh. `0` revalidates frequently and increases network traffic. |
+| `GH_TOKEN` or `GITHUB_TOKEN` | Unset | Authenticate requests to GitHub. `GH_TOKEN` takes precedence. |
+| `GHFS_NO_REST` | `0` | Set to `1` to use Git metadata and the raw CDN without calling the GitHub REST API. |
+
+With no override, ghfs uses `$XDG_CACHE_HOME/ghfs` if set. Otherwise the
+parent is `~/.cache/ghfs` on Linux or `~/Library/Caches/ghfs` on macOS.
+Keep the cache private. Contents already downloaded remain available to the
+cache owner when credentials change. Use a separate cache directory for each
+account if they need to stay isolated.
+
+## GitHub requests
+
+Public repositories work anonymously. To use authenticated access, pass a
+read-only token through the process environment, including the service
+environment if you use a managed mount. ghfs never runs `gh auth token`.
+Do not put tokens in a Nix expression, a command-line argument or a URL.
+
+The normal path uses GitHub Trees for directory metadata, Git for revalidation
+and the raw CDN for most files. All processes sharing a cache can run one REST,
+two Git and four raw requests concurrently. When GitHub reports the remaining
+REST budget and a future reset time, ghfs saves the last 10% of the allowance
+for other tools and switches to Git metadata. For example, it stops spending
+REST points at 6 of 60, or 500 of 5,000. If the allowance is missing or small,
+the threshold is five points. Other tools sharing an IP or token can still
+spend those points.
+
+A busy token can also hit a [per-minute limit](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits)
+with plenty of hourly requests left. On larger allowances, ghfs samples
+the balance for one minute. If it observes about 300 requests during that
+sample, it switches to Git for 60 seconds. Usage by other tools on the
+same token counts toward the estimate. This requires no extra API calls.
+
+`ghfs cache --json` shows when either reserve ends in `rest_reserve_until`.
+Server-requested pauses appear separately under `retry_at`, keyed by
+`rest`, `git` or `raw`. Both fields use Unix seconds.
+
+For a secondary rate limit with no retry time, ghfs waits at least a minute
+before allowing another request to that endpoint. Repeated limits double the
+delay up to an hour. Server instructions can require longer. A successful
+response clears the backoff. No background retry runs just because a pause
+has expired.
+
+```sh
+GHFS_NO_REST=1 ghfs ls octocat/Hello-World
+GHFS_NO_REST=1 ghfs mount
+```
+
+Git trees omit file lengths. A Git-only directory listing downloads no file
+bodies. A direct `ghfs cat` starting in the first block can learn the size from
+that block's response. Metadata lookups and seeks to later blocks can need a
+separate HTTP HEAD request, so `ls -l` can be slower on large directories.
+A private file hidden from the CDN may require REST for a large range. Any
+GitHub endpoint can throttle requests. For Home Manager or NixOS services,
+set [`services.ghfs.noRest`](/nix#github-requests) to disable REST. Use
+`--offline` when you need a strict guarantee of no network access.
+
+## Isolated mount
+
+Use a separate directory and cache to try the new build without affecting
+another instance.
+
+```sh
+scratch=$(mktemp -d)
+export GHFS_CACHE_DIR="$scratch/cache"
+export GHFS_MOUNT_POINT="$scratch/mnt"
+ghfs mount
+```
+
+The process stays in the foreground. Send Ctrl-C to unmount it.

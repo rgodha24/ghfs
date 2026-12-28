@@ -1,0 +1,420 @@
+namespace bloodfs
+
+/// A process mutex protects one SQLite handle. The directory lock also
+/// serializes independent CLI processes during multi-transaction operations.
+/// Every public operation releases both before returning to the caller.
+pub shareable extern service Storage {
+    priv fn lock() -> i32 = "ghfs_db_lock";
+    priv fn unlock() = "ghfs_db_unlock";
+    priv fn open(path: [u8]) -> i32 = "ghfs_db_open";
+    priv fn run(sql: [u8], a: [u8], b: [u8]) -> i64 = "ghfs_db_run";
+    priv fn prepare(slot: u32, sql: [u8]) -> i32 = "ghfs_db_prepare";
+    priv fn step(slot: u32, key: [u8], mut cells: [u64]) -> i32 = "ghfs_db_step";
+    priv fn write(slot: u32, key: [u8], value: [u8]) -> i32 = "ghfs_db_write";
+    priv fn hit(key: [u8], hash: u64, reserve: u64) -> u32 = "ghfs_db_hit";
+    priv fn stage_hits(slot: u32) -> i32 = "ghfs_db_stage_hits";
+    priv fn scalar(slot: u32, arg: u64) -> i64 = "ghfs_db_scalar";
+    priv fn has_journal() -> i32 = "ghfs_db_has_journal";
+    priv fn journal_bytes() -> i64 = "ghfs_db_journal_bytes";
+    priv fn vacuum(pages: u64, stop_at: u64) -> i32 = "ghfs_db_vacuum";
+    priv fn file_size(trim_to: u64) -> i64 = "ghfs_db_file_size";
+    priv fn payload(slot: u32, key: [u8], limit: u64) -> i32 = "ghfs_db_payload";
+    priv fn read(offset: u64, mut dest: [u8]) -> i32 = "ghfs_db_read";
+    priv fn buffer(key: [u8], value: [u8]) = "ghfs_db_buffer";
+    priv fn buffer_read(key: [u8], expected: u64, offset: u64, mut dest: [u8]) -> i32 = "ghfs_db_buffer_read";
+    priv fn rows(sql: [u8], a: [u8], b: [u8]) -> i32 = "ghfs_db_rows";
+    priv fn next(mut dest: [u8]) -> i32 = "ghfs_db_next";
+}
+
+priv const LOOKUP_STMT: u32 = 0
+priv const HIT_STMT: u32 = 1
+priv const CATALOG_STMT: u32 = 2
+priv const PAYLOAD_STMT: u32 = 3
+priv const EVICT_STMT: u32 = 4
+priv const STORE_VERSION: u64 = 4
+
+priv fn require_db(rc: i32) fails { Fault } {
+    if rc < 0 { fail Fault { code: -rc, message: "cache database operation failed (errno ${-rc})" } }
+}
+
+priv fn query(sql: str, a: [u8], b: [u8]) -> u64 needs { Storage } fails { Fault } {
+    let n = Storage.run(sql, a, b)
+    if n < 0 { fail Fault { code: (-n).to_i32(), message: "cache database query failed (errno ${-n})" } }
+    n.to_u64()
+}
+
+priv fn scalar(sql: str) -> u64 needs { Storage } fails { Fault } {
+    query(sql, "", "")?
+}
+
+priv fn execute(sql: str) needs { Storage } fails { Fault } {
+    let _ = scalar(sql)?
+}
+
+priv fn catalog_id(key: str) -> u64 needs { Storage } fails { Fault } {
+    query("SELECT id FROM catalog WHERE key=?1", key, "")?
+}
+
+priv fn logical_bytes() -> u64 needs { Storage } fails { Fault } {
+    scalar("PRAGMA page_count")? * PAGE_BYTES
+}
+
+priv fn file_bytes() -> u64 needs { Storage } fails { Fault } {
+    let bytes = Storage.file_size(0)
+    if bytes < 0 { fail Fault { code: std.os.EIO, message: "could not measure cache database" } }
+    bytes.to_u64()
+}
+
+/// After SQLite has recovered any hot journal, its page count is
+/// authoritative. Only truncate a recognized GHFS database, never grow one.
+priv fn trim_vacuum_tail() needs { Storage } fails { Fault } {
+    if logical_bytes()? == file_bytes()? { return }
+    execute("BEGIN EXCLUSIVE")?
+    let end = logical_bytes()?
+    if end == 0 || Storage.file_size(end) < 0 {
+        fail Fault { code: std.os.EIO, message: "invalid cache database length" }
+    }
+    execute("COMMIT")?
+}
+
+priv fn current_limit() -> u64 needs { Storage } fails { Fault } {
+    scalar("SELECT quota FROM policy WHERE id=1")?
+}
+
+/// max_page_count belongs to a connection, so reapply the persisted limit
+/// under the same lock as each write, including when a CLI resized the cache.
+priv fn set_ceiling(limit: u64) needs { Storage } fails { Fault } {
+    let pages = data_pages(limit)
+    if scalar("PRAGMA max_page_count=$pages")? != pages {
+        fail Fault { code: std.os.EIO, message: "could not apply cache page limit" }
+    }
+}
+
+/// SQLite replays a hot journal automatically. A kill before the journal's
+/// header was synced can leave a cold, unused file. Let SQLite recycle and
+/// unlink it via a tiny transaction instead of manipulating its files.
+priv fn recycle_journal() needs { Storage } fails { Fault } {
+    if Storage.has_journal() != 0 { execute("PRAGMA user_version=$STORE_VERSION")? }
+}
+
+/// Offline reads and cache management leave the profile alone. The first
+/// online user claims an empty store under the cross-process directory lock.
+priv fn bind_origin(origin: str) needs { Storage } fails { Fault } {
+    if origin.is_empty() { return }
+    let state = query("""
+        SELECT CASE WHEN origin=?1 THEN 1
+                    WHEN origin=X'' AND entries=0 THEN 2
+                    WHEN origin=X'' THEN 3 ELSE 0 END
+        FROM policy WHERE id=1
+    """, origin, "")?
+    match state {
+        1 => (),
+        2 => { let _ = query("UPDATE policy SET origin=?1 WHERE id=1", origin, "")? },
+        3 => fail Fault { code: std.os.EINVAL, message: "cache has no recorded origin, run 'ghfs cache prune' or set a new GHFS_CACHE_DIR" },
+        _ => fail Fault { code: std.os.EINVAL, message: "cache belongs to a different origin, set a separate GHFS_CACHE_DIR" },
+    }
+}
+
+pub fn cache_open(path: str, origin: str = "") needs { Storage } fails { Fault } {
+    if !origin.is_empty() && origin != "github" &&
+        (origin.len() != 64 || !std.enc.is_lower_hex(origin)) {
+        fail Fault { code: std.os.EINVAL, message: "invalid cache origin profile" }
+    }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    flush_reads()
+    require_db(Storage.open(path))?
+    let version = scalar("PRAGMA user_version")?
+    if version == 0 {
+        if scalar("PRAGMA application_id")? != 0 || scalar("SELECT count(*) FROM sqlite_master")? != 0 {
+            fail Fault { code: std.os.EINVAL, message: "cache path already contains an unrelated database" }
+        }
+    } else if version > STORE_VERSION || scalar("PRAGMA application_id")? != 0x47484653 {
+        fail Fault { code: std.os.EINVAL, message: "incompatible cache database version" }
+    }
+    if version == 0 { execute("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL")? }
+    // Target 1 MiB of reusable pages on this connection. A bounded write
+    // can temporarily pin more. Keep spill off so the rollback journal
+    // needs only the single header budgeted by data_pages().
+    execute("""
+        PRAGMA journal_mode=DELETE;
+        PRAGMA synchronous=FULL;
+        PRAGMA temp_store=MEMORY;
+        PRAGMA cache_size=-1024;
+        PRAGMA cache_spill=OFF;
+        PRAGMA secure_delete=OFF;
+        CREATE TEMP TABLE hits(seq INTEGER PRIMARY KEY, key BLOB UNIQUE NOT NULL);
+    """)?
+    // A process can exit after committing the empty store's fast reclaim
+    // and before restoring incremental vacuum. Reapply it on that open.
+    if version != 0 && scalar("PRAGMA auto_vacuum")? == 1 {
+        execute("PRAGMA auto_vacuum=INCREMENTAL")?
+    }
+    if scalar("PRAGMA page_size")? != PAGE_BYTES || scalar("PRAGMA auto_vacuum")? != 2 {
+        fail Fault { code: std.os.EINVAL, message: "incompatible cache database format" }
+    }
+    // Separate the access index from the value pages. Updating recency
+    // never rewrites an 8 MiB value. Statistics never scan the index.
+    if version == 0 {
+        execute("""
+            BEGIN IMMEDIATE;
+            CREATE TABLE policy(id INTEGER PRIMARY KEY, quota INTEGER NOT NULL, entries INTEGER NOT NULL,
+                origin BLOB NOT NULL DEFAULT X'', rest_until INTEGER NOT NULL DEFAULT 0,
+                raw_until INTEGER NOT NULL DEFAULT 0, git_until INTEGER NOT NULL DEFAULT 0,
+                reserve_until INTEGER NOT NULL DEFAULT 0, rest_delay INTEGER NOT NULL DEFAULT 0,
+                raw_delay INTEGER NOT NULL DEFAULT 0, git_delay INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO policy(id,quota,entries) VALUES(1,${DEFAULT_MAX_BYTES},0);
+            CREATE TABLE catalog(id INTEGER PRIMARY KEY, key BLOB UNIQUE NOT NULL, tick INTEGER NOT NULL, size INTEGER NOT NULL);
+            CREATE INDEX oldest ON catalog(tick);
+            CREATE TABLE payload(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+            CREATE TRIGGER added AFTER INSERT ON catalog
+                BEGIN UPDATE policy SET entries=entries+1 WHERE id=1; END;
+            CREATE TRIGGER removed AFTER DELETE ON catalog
+                BEGIN DELETE FROM payload WHERE id=old.id; UPDATE policy SET entries=entries-1 WHERE id=1; END;
+            PRAGMA application_id=0x47484653;
+            PRAGMA user_version=$STORE_VERSION;
+            COMMIT;
+        """)?
+    }
+    set_ceiling(current_limit()?)?
+    trim_vacuum_tail()?
+    if version == 1 {
+        // Keep the quota and any offline data. The old format had no
+        // provenance, so network use must start from an empty catalog.
+        execute("""
+            BEGIN IMMEDIATE;
+            ALTER TABLE policy ADD COLUMN origin BLOB NOT NULL DEFAULT X'';
+            ALTER TABLE policy ADD COLUMN rest_until INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE policy ADD COLUMN raw_until INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE policy ADD COLUMN git_until INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version=2;
+            COMMIT;
+        """)?
+    }
+    if version == 1 || version == 2 {
+        execute("""
+            BEGIN IMMEDIATE;
+            ALTER TABLE policy ADD COLUMN reserve_until INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version=3;
+            COMMIT;
+        """)?
+    }
+    if version >= 1 && version < 4 {
+        execute("""
+            BEGIN IMMEDIATE;
+            ALTER TABLE policy ADD COLUMN rest_delay INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE policy ADD COLUMN raw_delay INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE policy ADD COLUMN git_delay INTEGER NOT NULL DEFAULT 0;
+            PRAGMA user_version=$STORE_VERSION;
+            COMMIT;
+        """)?
+    }
+    recycle_journal()?
+    bind_origin(origin)?
+    require_db(Storage.prepare(LOOKUP_STMT, "SELECT id,size FROM catalog WHERE key=?1"))?
+    require_db(Storage.prepare(HIT_STMT, "INSERT INTO temp.hits(key,seq) VALUES(?1,?2)"))?
+    require_db(Storage.prepare(CATALOG_STMT, """
+        INSERT INTO catalog(key,tick,size)
+        VALUES(?1, (SELECT ifnull(max(tick),0)+1 FROM catalog), length(?2))
+        ON CONFLICT(key) DO UPDATE SET tick=excluded.tick, size=excluded.size
+    """))?
+    require_db(Storage.prepare(PAYLOAD_STMT, """
+        INSERT OR REPLACE INTO payload VALUES((SELECT id FROM catalog WHERE key=?1),?2)
+    """))?
+    require_db(Storage.prepare(EVICT_STMT, """
+        DELETE FROM catalog WHERE id=(SELECT id FROM catalog WHERE id!=?1 ORDER BY tick LIMIT 1)
+        RETURNING size+length(key)+1
+    """))?
+}
+
+// Only these program-defined column names are ever interpolated into SQL.
+priv fn retry_column(endpoint: str) -> str fails { Fault } {
+    match endpoint {
+        "rest" => "rest_until",
+        "raw" => "raw_until",
+        "git" => "git_until",
+        "reserve" => "reserve_until",
+        _ => fail Fault { code: std.os.EINVAL, message: "unknown GitHub endpoint" },
+    }
+}
+
+pub fn cache_retry_at(endpoint: str) -> u64 needs { Storage } fails { Fault } {
+    let column = retry_column(endpoint)?
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    scalar("SELECT $column FROM policy WHERE id=1")?
+}
+
+/// The policy row cannot be evicted or pruned. An out-of-order response
+/// may extend a cooldown but can never shorten one from a different worker.
+pub fn cache_defer(endpoint: str, until: u64) needs { Storage } fails { Fault } {
+    let column = retry_column(endpoint)?
+    if until > 9_223_372_036_854_775_807 {
+        fail Fault { code: std.os.EINVAL, message: "invalid retry deadline" }
+    }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    set_ceiling(current_limit()?)?
+    let clear = if endpoint == "reserve" { "" } else { ", ${endpoint}_delay=0" }
+    execute("UPDATE policy SET $column=$until${clear} WHERE id=1 AND $column<$until")?
+}
+
+// The request started after observing an expired deadline. Only its first
+// throttled reply advances the backoff. Other transfers already in flight
+// can extend the server's deadline without multiplying the same penalty.
+priv fn cache_backoff(endpoint: str, observed: u64, now: u64, suggested: u64) -> u64
+    needs { Storage } fails { Fault } {
+    let column = retry_column(endpoint)?
+    if endpoint == "reserve" || suggested > std.i64.MAX.to_u64() || now > std.i64.MAX.to_u64() - 3600 {
+        fail Fault { code: std.os.EINVAL, message: "invalid retry deadline" }
+    }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let active = scalar("SELECT $column FROM policy WHERE id=1")?
+    let until = std.num.max(suggested, now + 1)
+    if active > now {
+        if until <= active { return active }
+        set_ceiling(current_limit()?)?
+        execute("UPDATE policy SET $column=$until WHERE id=1")?
+        return until
+    }
+    // Forget the streak after an hour idle. Always honor a longer server
+    // pause, even when it exceeds the one-hour cap on our own delay.
+    if active != 0 && active == observed && now - active < 3600 {
+        let prior = scalar("SELECT ${endpoint}_delay FROM policy WHERE id=1")?
+        until = std.num.max(until, now + 2 * std.num.min(prior, 1800))
+    }
+    let delay = std.num.min(until - now, 3600)
+    set_ceiling(current_limit()?)?
+    execute("UPDATE policy SET $column=$until, ${endpoint}_delay=$delay WHERE id=1")?
+    until
+}
+
+// A success from an earlier wave must never cancel a newer shared pause.
+priv fn cache_resumed(endpoint: str, observed: u64) needs { Storage } fails { Fault } {
+    let column = retry_column(endpoint)?
+    if endpoint == "reserve" { fail Fault { code: std.os.EINVAL, message: "invalid retry endpoint" } }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    set_ceiling(current_limit()?)?
+    execute("UPDATE policy SET $column=0, ${endpoint}_delay=0 WHERE id=1 AND $column=$observed")?
+}
+
+pub fn cache_stats() -> Stats needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let limit = current_limit()?
+    recycle_journal()?
+    Stats { used: file_bytes()?, limit, entries: scalar("SELECT entries FROM policy WHERE id=1")? }
+}
+
+pub fn cache_keys(prefix: str, limit: u64) -> Vec<str> needs { Storage } fails { Fault } {
+    scan_keys(prefix, limit, "SELECT key FROM catalog WHERE key>=?1 AND key<?2 ORDER BY key",
+        MAX_KEY_BYTES, |row| .Some(row.len))?
+}
+
+// A query can append a bounded value to a key for filtering in one pass.
+// The decoder returns the key length or skips this row, without recording
+// cache hits on every value visited by a listing.
+priv fn scan_keys(prefix: str, limit: u64, sql: str, capacity: u64, decode: |[u8]| -> Option<u64>)
+    -> Vec<str> needs { Storage } fails { Fault } {
+    if limit == 0 || prefix.len() > MAX_KEY_BYTES { return [] }
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    // Valid UTF-8 keys never contain 0xff, making this a tight indexed range.
+    let upper = std.bytes.of_str(prefix)
+    upper.push(255)
+    require_db(Storage.rows(sql, prefix, upper.view_of()))?
+    let buf: Vec<u8> = Vec.filled(capacity, 0)
+    let result: Vec<str> = []
+    let left = MAX_ITEM_BYTES
+    while result.len() < limit {
+        let n = Storage.next(mut buf.slice_mut(0, capacity))
+        require_db(n)?
+        if n == 0 { break }
+        let .Some(size) = decode(buf[0..n.to_u64()-1]) else { continue }
+        if size + 24 > left { break }
+        left -= size + 24
+        let s = std.text.from_utf8_slice(buf[0..size]) catch {
+            std.Malformed { .. } => fail Fault { code: std.os.EIO, message: "cache contains invalid key" },
+        }
+        result.push(move s)
+    }
+    result
+}
+
+test "shared secondary throttles double once per attempt and reset after recovery" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-backoff")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        cache_limit(MIN_CACHE_BYTES)?
+        let now: u64 = 10_000
+        // Multiple replies from the same burst count as one failure.
+        assert cache_backoff("raw", 0, now, now + 60)? == 10_060
+        assert cache_backoff("raw", 0, now, now + 60)? == 10_060
+        assert cache_backoff("raw", 0, now, now + 65)? == 10_065
+        assert cache_backoff("git", 0, now, now + 60)? == 10_060
+        cache_open(path)?
+        let at: u64 = 10_065
+        for delay in [120u64, 240, 480, 960, 1920, 3600, 3600] {
+            let next = cache_backoff("raw", at, at, at + 60)?
+            assert next == at + delay
+            cache_resumed("raw", at)?
+            assert cache_retry_at("raw")? == next
+            at = next
+        }
+        // Server instructions can prescribe a longer wait than our cap.
+        let later = cache_backoff("raw", at, at, at + 5000)?
+        assert later == at + 5000
+        cache_resumed("raw", later)?
+        assert cache_retry_at("raw")? == 0
+        assert cache_backoff("raw", 0, later, later + 60)? == later + 60
+        assert cache_backoff("git", 10_060, later, later + 60)? == later + 60
+        assert cache_retry_at("rest")? == 0
+        assert (try cache_backoff("reserve", 0, now, now + 60)).is_err()
+    }
+}
+
+test "policy isolates origins and retains independent cooldowns at the minimum quota" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-policy-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        let digest = "c0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+        // A cache-only command may run before any network operation.
+        cache_open(path)?
+        cache_limit(MIN_CACHE_BYTES)?
+        cache_open(path, digest)?
+        assert cache_retry_at("rest")? == 0
+        cache_defer("rest", 4_100_000_000)?
+        cache_defer("rest", 3_900_000_000)?
+        cache_defer("git", 4_200_000_000)?
+        assert cache_retry_at("raw")? == 0
+        assert cache_retry_at("rest")? == 4_100_000_000
+        cache_defer("raw", 4_300_000_000)?
+        assert (try cache_defer("raw", std.u64.MAX)).is_err()
+        assert (try cache_defer("other", 55)).is_err()
+        assert (try cache_retry_at("other")).is_err()
+        assert cache_stats()?.entries == 0
+        cache_put("hot", "content")?
+        cache_open(path)?
+        assert cache_get("hot")? == .Some(std.bytes.of_str("content"))
+        assert (try cache_open(path, "github")).is_err()
+        assert (try cache_open(path, "invalid")).is_err()
+        cache_open(path, digest)?
+        assert cache_get("hot")? is .Some(_)
+        cache_limit(1_048_576)?
+        cache_put("large", Vec.filled<u8>(200_000, 42).view_of())?
+        cache_limit(MIN_CACHE_BYTES)?
+        cache_prune()?
+        assert (try cache_open(path, "github")).is_err()
+        cache_open(path, digest)?
+        assert cache_retry_at("rest")? == 4_100_000_000
+        assert cache_retry_at("git")? == 4_200_000_000
+        assert cache_retry_at("raw")? == 4_300_000_000
+        let stats = cache_stats()?
+        assert stats.limit == MIN_CACHE_BYTES && stats.used <= stats.limit && stats.entries == 0
+    }
+}

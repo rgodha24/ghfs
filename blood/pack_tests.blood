@@ -1,0 +1,213 @@
+namespace bloodfs
+
+priv fn sample_blob(text: str) -> Entry {
+    Entry { name: "file", mode: 0o100400, size: text.len(), oid: blob_oid(text) }
+}
+
+test "explicit Git wants are unique, valid, and bounded before transfer" {
+    assert valid_batch_size(96, 3_145_728)
+    assert !valid_batch_size(97, 1_048_577)
+    assert valid_batch_size(256, 1_048_576)
+    assert !valid_batch_size(257, 1)
+    let blob = sample_blob("Hello World!\n")
+    let plan = batch_plan([blob.clone()])?
+    assert plan.post == "0012command=fetch\n00010032want ${blob.oid}\n000eofs-delta\n0010no-progress\n0009done\n0000"
+    assert (try batch_plan([blob.clone(), blob.clone()])).is_err()
+    blob.oid = "invalid"
+    assert (try batch_plan([blob])).is_err()
+    let entries: Vec<Entry> = []
+    for i in 0..96 {
+        let entry = sample_blob("$i")
+        entry.size = 32_768
+        entries.push(move entry)
+    }
+    assert batch_plan(entries)?.size == 3_145_728
+    entries[0].size += 1
+    assert (try batch_plan(entries)).is_err()
+    entries[0].size = 1
+    let big = sample_blob("large")
+    big.size = 1_048_577
+    assert (try batch_plan([big])).is_err()
+    entries.push(sample_blob("extra"))
+    assert (try batch_plan(entries)).is_err()
+}
+
+test "GitHub v2 pack can split the final checksum byte over sideband packets" {
+    // octocat/Hello-World README. 0006, channel 1 and one byte end the pack.
+    let wire = std.enc.hex_decode_vec("303030647061636b66696c650a30303361015041434b00000002000000013d789cf348cdc9c95708cf2fca4951e4020020910448bcdc439cebd3ad4afc54a34855053cb54afdbd30303036010830303030")?
+    let pack = unframe_pack(wire)?
+    let entries: Vec<Entry> = [sample_blob("Hello World!\n")]
+    let plan = batch_plan(entries)?
+    assert std.bytes.eq(decode_pack(pack.clone(), plan, entries)?.blobs[0], "Hello World!\n")
+    assert (try unframe_pack(wire[0..wire.len()-1])).is_err()
+    assert (try unframe_pack("000dpackfile\n0006\x03x0000")).is_err()
+    assert (try unframe_pack("000dpackfile\n0000extra")).is_err()
+    let wrong: Vec<Entry> = [sample_blob("Hello world!\n")]
+    assert (try decode_pack(pack.clone(), batch_plan(wrong)?, wrong)).is_err()
+    entries[0].size += 1
+    assert (try decode_pack(pack.clone(), batch_plan(entries)?, entries)).is_err()
+    pack[15] ^= 1
+    assert (try decode_pack(move pack, plan, entries)).is_err()
+}
+
+// Create a whole "Hello" object followed by an OFS delta, REF delta, or
+// duplicate. The delta copies the first five bytes and appends '!'.
+priv fn two_blobs(kind: u8) -> Vec<u8> {
+    let pack = std.bytes.Bytes.new()
+    pack.push_str("PACK")
+    pack.push_u32_be(2)
+    pack.push_u32_be(2)
+    pack.push_byte(0x35)
+    pack.push_bytes(std.compress.deflate.deflate_zlib("Hello"))
+    let distance = pack.len() - 12
+    if kind == 3 {
+        pack.push_byte(0x35)
+        pack.push_bytes(std.compress.deflate.deflate_zlib("Hello"))
+    } else {
+        pack.push_byte((kind << 4) | 6)
+        if kind == 6 { pack.push_byte(distance.to_u8()) }
+        else { pack.push_bytes(std.crypto.sha1("blob 5\0Hello")) }
+        pack.push_bytes(std.compress.deflate.deflate_zlib([5,6,0x90,5,1,'!']))
+    }
+    let digest = std.crypto.sha1(pack.view_of())
+    pack.push_bytes(digest)
+    pack.into_vec()
+}
+
+test "only complete packs are returned, in want order, including OFS and REF deltas" {
+    let entries: Vec<Entry> = [sample_blob("Hello!"), sample_blob("Hello")]
+    let plan = batch_plan(entries)?
+    for kind in [6u8, 7u8] {
+        let batch = decode_pack(two_blobs(kind), plan, entries)?
+        let blobs = move batch.blobs
+        assert std.bytes.eq(blobs[0], "Hello!") && std.bytes.eq(blobs[1], "Hello")
+    }
+    assert (try decode_pack(two_blobs(3), plan, entries)).is_err()
+}
+
+test "Git-only scan packs keep the first size exact and limit each unknown neighbor" {
+    let wants: Vec<Entry> = [sample_blob("Hello!"), sample_blob("Hello")]
+    assert (try batch_plan(wants, true)).is_err()
+    wants[1].size = UNKNOWN_SIZE
+    assert (try batch_plan(wants)).is_err()
+    let plan = batch_plan(wants, true)?
+    assert plan.size == 6 + SMALL_FILE
+    let batch = decode_pack(two_blobs(6), plan, wants)?
+    assert std.bytes.eq(batch.blobs[1], "Hello")
+    wants[0].size += 1
+    assert (try decode_pack(two_blobs(7), batch_plan(wants, true)?, wants)).is_err()
+    wants[0].size = UNKNOWN_SIZE
+    assert (try batch_plan(wants, true)).is_err()
+    wants[0].size = SMALL_FILE
+    for i in 2..UNSIZED_WANTS {
+        let extra = sample_blob("$i")
+        extra.size = UNKNOWN_SIZE
+        wants.push(move extra)
+    }
+    assert batch_plan(wants, true)?.size == UNSIZED_WANTS * SMALL_FILE
+    wants[1].mode = LINK_MODE
+    assert (try batch_plan(wants, true)).is_err()
+    wants[1].mode = 0o100400
+    let excess = sample_blob("overflow")
+    excess.size = UNKNOWN_SIZE
+    wants.push(move excess)
+    assert (try batch_plan(wants, true)).is_err()
+}
+
+test "Git delta lengths, copy offsets and output are bounded" {
+    assert std.bytes.eq(apply_delta([5,4,0x91,1,4], "Hello", 4)?, "ello")
+    assert (try apply_delta([5,4,0x91,2,4], "Hello", 4)).is_err()
+    assert (try apply_delta([5,4,0x91,1,4], "Hello", 3)).is_err()
+    assert (try apply_delta([5,1,0], "Hello", 1)).is_err()
+    assert (try apply_delta([0x80,0x80,0x80,0], "", 1)).is_err()
+    assert (try apply_delta([5,1,1], "Hello", 1)).is_err()
+    // An omitted copy length means 64 KiB in Git's delta format.
+    let base: Vec<u8> = Vec.filled(65536, 77)
+    assert apply_delta([128,128,4,128,128,4,128], base, 65536)? == base
+}
+
+test "treeless pin replies can omit the shallow boundary but must delimit it correctly" {
+    let id = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"
+    let sideband = "000dpackfile\n0006\x01x0000"
+    let start = "0011shallow-info\n"
+    assert commit_pack("${start}0001$sideband", id)? == ['x']
+    assert commit_pack("${start}0034shallow ${id}0001$sideband", id)? == ['x']
+    assert commit_pack("${start}0035shallow $id\n0001$sideband", id)? == ['x']
+    assert (try commit_pack("${start}0034shallow ${id}0000$sideband", id)).is_err()
+    let missing_ref = try commit_pack("0049ERR upload-pack: not our ref $id", id)
+    assert missing_ref is .Err(miss) && miss.code == std.os.ENOENT
+    let transient = try commit_pack("0013ERR unavailable", id)
+    assert transient is .Err(other) && other.code == std.os.EIO
+    let noncommit = try unpack_objects(two_blobs(6), .Commit)
+    assert noncommit is .Err(bad) && bad.code == std.os.ENOENT
+}
+
+test "commit pins follow verified tag references and check target types" {
+    let tree = "b4eecafa9be2f2006ce1b709d6857b07069b4608"
+    let content = std.bytes.of_str("tree $tree\n\nfixture\n")
+    let commit = packed_oid(1, content)
+    let tag = std.bytes.of_str("object $commit\ntype commit\ntag fixture\n\nfixture\n")
+    let id = packed_oid(4, tag)
+    let objects: Vec<PackedObject> = [
+        PackedObject { kind: 1, oid: commit.clone(), bytes: move content },
+        PackedObject { kind: 4, oid: id.clone(), bytes: move tag },
+    ]
+    let (actual, root) = pinned_commit(objects, id)?
+    assert actual == commit && root == tree
+    assert (try pinned_commit(objects, tree)).is_err()
+    objects[1].bytes = std.bytes.of_str("object $commit\ntype tag\n")
+    assert (try pinned_commit(objects, id)).is_err()
+    assert (try header_oid("tree invalid\n", "tree ")).is_err()
+}
+
+// A 4 KiB base followed by an inline literal delta. Its instruction stream
+// itself compresses well, but can never serve as the cache representation.
+priv fn compressed_pair(padding: u64) -> Vec<u8> fails { std.Malformed } {
+    let pack = std.bytes.Bytes.new()
+    pack.push_str("PACK")
+    pack.push_u32_be(2)
+    pack.push_u32_be(2)
+    pack.push_bytes([0xb0, 0x80, 2])
+    let base = Vec.filled<u8>(4096, 'a')
+    let zlib = std.compress.deflate.deflate_zlib(base)
+    pack.push_bytes(zlib[0..2])
+    // Empty uncompressed blocks preserve length, data and Adler checksum.
+    for _ in 0..padding { pack.push_bytes([0, 0, 0, 255, 255]) }
+    pack.push_bytes(zlib[2..zlib.len()])
+    // A REF delta with 4,133 bytes of instructions (4 + 32 * 128 + 33).
+    let delta = std.bytes.Bytes.new()
+    delta.push_bytes([128, 32, 128, 32])
+    for _ in 0..32 {
+        delta.push_byte(127)
+        delta.push_bytes(Vec.filled<u8>(127, 'b'))
+    }
+    delta.push_byte(32)
+    delta.push_bytes(Vec.filled<u8>(32, 'b'))
+    pack.push_bytes([0xf5, 0x82, 2])
+    pack.push_bytes(std.enc.hex_decode_vec(blob_oid(base))?)
+    pack.push_bytes(std.compress.deflate.deflate_zlib(delta.view_of()))
+    let digest = std.crypto.sha1(pack.view_of())
+    pack.push_bytes(digest)
+    pack.into_vec()
+}
+
+test "cache rows only reuse standalone zlib streams within the cache block budget" {
+    let a = Vec.filled<u8>(4096, 'a')
+    let b = Vec.filled<u8>(4096, 'b')
+    let wants: Vec<Entry> = [
+        Entry { name: "b", oid: blob_oid(b), mode: 0o100400, size: b.len() },
+        Entry { name: "a", oid: blob_oid(a), mode: 0o100400, size: a.len() },
+    ]
+    let plan = batch_plan(wants)?
+    for n in [1u64, CODEC_BLOCKS] {
+        let batch = decode_pack(compressed_pair(n)?, plan, wants)?
+        assert batch.blobs[0] == b && batch.blobs[1] == a
+        assert batch.streams[0].is_none()
+        assert batch.streams[1].is_some() == (n == 1)
+        let rows = encode_batch(move batch)
+        assert std.compress.deflate.inflate_into_exact(rows[0], b.len(), CODEC_BLOCKS)? == b
+        assert std.compress.deflate.inflate_into_exact(rows[1], a.len(), CODEC_BLOCKS)? == a
+    }
+    let excessive = compressed_pair(1024)?
+    assert (try decode_pack(move excessive, plan, wants)).is_err()
+}

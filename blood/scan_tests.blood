@@ -1,0 +1,220 @@
+namespace bloodfs
+
+priv fn scan_history(count: u64, same_reader: u64, width: u64) -> FileHistory {
+    FileHistory { count, same_reader, width, listed_ms: 0, window: 0, suffix: 0,
+        prior_ms: std.u64.MAX, prior_count: 0, prior_suffix: 0, repeated: 0, prior_step: 0, step: 0 }
+}
+
+test "measurement windows grow after actual demand within a shared limit" {
+    let history = scan_history(7, 3, 128)
+    history.parallel = 1
+    assert measurement_window(history, DEFAULT_MAX_BYTES) == 8
+    history.count = 8
+    assert measurement_window(history, 33_554_431) == 8
+    assert measurement_window(history, DEFAULT_MAX_BYTES) == 16
+    history.same_reader = 255
+    assert measurement_window(history, DEFAULT_MAX_BYTES) == 8
+    history.window = 8
+    assert measurement_window(history, DEFAULT_MAX_BYTES) == 16
+    history.window = 16
+    assert measurement_window(history, DEFAULT_MAX_BYTES) == 32
+}
+
+test "a listing permits two reads while direct opens need a third" {
+    let history = scan_history(1, 1, 128)
+    assert file_run(history, [4], 5) == (1, 4, 4)
+    assert file_run(history, [4], 3) == (-1, 4, 4)
+    history.listed_ms = 2001
+    assert file_run(history, [4], 5) == (0, 4, 4)
+    history.count = 2
+    history.same_reader = 3
+    assert file_run(history, [4, 3], 5) == (1, 3, 4)
+    assert file_run(history, [4, 3], 2) == (0, 3, 4)
+    assert file_run(history, [4, 3], 100) == (0, 3, 4)
+}
+
+test "interleaved readers need a frontier or their own matching run" {
+    let history = scan_history(1, 0, 512)
+    assert file_run(history, [301], 300) == (0, 301, 301)
+    assert file_run(history, [511], 510) == (-1, 511, 511)
+    history.count = 3
+    assert file_run(history, [304, 303, 302], 305) == (1, 304, 304)
+    assert file_run(history, [304, 303, 302], 301) == (0, 302, 302)
+    history.same_reader = 5
+    assert file_run(history, [303, 9, 304], 302) == (-1, 304, 303)
+    history.step = 1
+    history.window = 32
+    assert file_run(history, [309, 305, 306], 308) == (1, 308, 308)
+    history = scan_history(0, 0, 12)
+    history.prior_ms = 250
+    history.prior_count = 6
+    history.prior_step = -1
+    assert file_run(history, [], 11) == (-1, 11, 11)
+    history.prior_ms += 1
+    assert file_run(history, [], 11) == (0, 11, 11)
+}
+
+test "nearby or anonymous workers keep the directory scan lock" {
+    let history = scan_history(2, 1, 512)
+    assert disjoint_scan(history, [49, 34], 50)
+    assert !disjoint_scan(history, [49, 35], 50)
+    assert !disjoint_scan(history, [34, 49], 50)
+    assert !disjoint_scan(scan_history(2, 0, 0), [49, 34], 50)
+    assert !disjoint_scan(scan_history(2, 1, 96), [49, 34], 50)
+    history.listed_ms = 2001
+    assert !disjoint_scan(history, [49, 34], 50)
+}
+
+priv fn scan_row(name: str) -> Entry {
+    Entry { mode: 0o100400, size: 40, name: name.clone(), oid: "0000000000000000000000000000000000000001" }
+}
+
+test "filename patterns require every eligible match between real reads" {
+    let history = scan_history(2, 3, 50)
+    let rows: Vec<Entry> = [scan_row("a.rs"), scan_row("b.c"), scan_row("c.rs"),
+        scan_row("d.go"), scan_row("e.py"), scan_row("f.rs")]
+    assert scan_filter(rows, 2, history) is .Some(filter) && filter.suffix == ".rs"
+    rows[1].name = "b.rs"
+    assert scan_filter(rows, 2, history).is_none()
+    rows[1].mode = DIR_MODE
+    assert scan_filter(rows, 2, history) is .Some(filter) && filter.suffix == ".rs"
+    rows[1].mode = LINK_MODE
+    assert scan_filter(rows, 2, history).is_some()
+    rows[1].mode = 0o100400
+    rows[1].size = SMALL_FILE + 1
+    assert scan_filter(rows, 2, history).is_some()
+    assert file_suffix(".env").is_empty()
+    assert file_suffix("src/.hidden").is_empty()
+    assert file_suffix("foo.bar/baz").is_empty()
+    assert file_suffix("src/file.test.ts") == ".ts"
+}
+
+test "a final filename word handles adjacent matches and preserves the extension if possible" {
+    let history = scan_history(2, 3, 12)
+    let pair: Vec<Entry> = [scan_row("a_test.go"), scan_row("b_test.go")]
+    assert scan_filter(pair, 0, history) is .Some(rule) && !matches_filter(rule, "b.go")
+    let rows: Vec<Entry> = [scan_row("a_test.go"), scan_row("b.go"),
+        scan_row("b_test.go"), scan_row("c.go"), scan_row("c_test.go")]
+    assert scan_filter(rows, 0, history).is_none()
+    assert scan_filter(rows, 2, history) is .Some(rule) &&
+        matches_filter(rule, "d_test.go") && !matches_filter(rule, "d_test.rs")
+    rows[4].name = "c_test.rs"
+    assert scan_filter(rows, 2, history) is .Some(rule) && matches_filter(rule, "d_test.js") &&
+        !matches_filter(rule, "d_test.js.map") && !matches_filter(rule, "d_tests.ts") &&
+        matches_filter(rule, "λ_test.js") && !matches_filter(rule, "ééé.rs") && !matches_filter(rule, "f🙂🙂.rs")
+    assert stem_suffix("a.spec.ts") == ".spec"
+    assert stem_suffix("a-long.c") == "-long"
+}
+
+test "paired suffixes require all observed matches and cannot cross hidden names" {
+    let history = scan_history(2, 3, 12)
+    let rows: Vec<Entry> = [scan_row("a.ts"), scan_row("b.jpg"), scan_row("c.tsx"),
+        scan_row("d.go"), scan_row("e.ts")]
+    assert scan_filter(rows, 2, history) is .Some(f) && matches_filter(f, "f.tsx") &&
+        matches_filter(f, "g.ts") && !matches_filter(f, "h.js")
+    rows[1].name = "b.tsx"
+    assert scan_filter(rows, 2, history).is_none()
+    assert related_suffixes(".c", ".h") && related_suffixes(".hpp", ".cpp")
+    assert related_suffixes(".jsx", ".tsx") && related_suffixes(".ts", ".js")
+    assert !related_suffixes(".rs", ".ts") && !related_suffixes(".js", ".rs")
+    let globs: Vec<Entry> = [scan_row("a.rs"), scan_row("b.c"), scan_row("c.ts"),
+        scan_row("d.cc"), scan_row("e.rs")]
+    assert scan_filter(globs, 2, history) is .Some(f) && matches_filter(f, "f.rs") &&
+        matches_filter(f, "g.ts") && !matches_filter(f, "h.c")
+    assert scan_filter([scan_row("a.rs"), scan_row("b.ts")], 0, history) is .Some(f) && f.suffix.is_empty()
+    assert !related_suffixes(".λ", ".π") && !related_suffixes(".rs", ".go")
+    assert scan_filter([scan_row("Cargo.lock"), scan_row("Cargo.toml")], 0, history).is_none()
+    assert scan_filter([scan_row(".a.rs"), scan_row("b.rs")], 0, history).is_none()
+}
+
+// Exercise the native observation table with the same anonymous reader
+// as NFS. Each snapshot gets a clean set of positions, even for identical
+// trees, and every window is observed through the mounted-read ABI.
+test "anonymous walks require ordered demand, fresh listings and two short completed windows" {
+    provide { Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-scan-history")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 7200, 1, 1, 1) == 0
+        let root = "0000000000000000000000000000000000000010"
+        let first = "0000000000000000000000000000000000000011"
+        let second = "0000000000000000000000000000000000000012"
+        let next = "0000000000000000000000000000000000000013"
+        let recent: [u64; 8] = [0; 8]
+        for snapshot in 101u64..109 {
+            let scope: [u8; 40] = [0; 40]
+            Runtime.mark_listed(root, "", snapshot, 3, std.u64.MAX)
+            for dir in [first.clone(), second.clone()] {
+                Runtime.mark_listed(dir, root, snapshot, 3, if dir == first { 0 } else { 1 })
+                let initial = Runtime.file_position(dir, snapshot, 0, mut recent, mut scope)
+                assert initial.count == 0 && initial.prior_count == 0
+                let _ = Runtime.file_position(dir, snapshot, 1, mut recent, mut scope)
+                let suffix: u64 = if snapshot == 104 && dir == second { 9 } else { 7 }
+                if snapshot == 106 && dir == second {
+                    // An in-flight pack that returns after a relist belongs to the old listing.
+                    Runtime.mark_listed(dir, root, snapshot, 3, 1)
+                    let fresh = Runtime.file_position(dir, snapshot, 1, mut recent, mut scope)
+                    assert fresh.listing != initial.listing
+                }
+                Runtime.file_batch(dir, snapshot, initial.listing, 1, 2, [0, 1], suffix, 1)
+                if snapshot == 102 && dir == second { Runtime.break_scan() }
+                if snapshot == 103 && dir == second { Runtime.mark_listed(next, root, snapshot, 3, 2) }
+                let _ = Runtime.file_position(dir, snapshot, 2, mut recent, mut scope)
+            }
+            if snapshot == 105 { Runtime.break_scan() }
+            if snapshot == 107 { Runtime.mark_listed(root, "", snapshot, 3, std.u64.MAX) }
+            if snapshot == 108 { Runtime.mark_listed(first, root, snapshot, 3, 0) }
+            if snapshot != 103 { Runtime.mark_listed(next, root, snapshot, 3, 2) }
+            let hint = Runtime.file_position(next, snapshot, 0, mut recent, mut scope)
+            if snapshot == 101 {
+                assert hint.prior_count == 2 && hint.prior_step == 1 && hint.prior_suffix == 7 && hint.repeated == 1
+                assert std.bytes.eq(scope, root)
+            } else { assert hint.prior_count == 0 }
+            assert Runtime.file_position(next, snapshot, 1, mut recent, mut scope).prior_count == 0
+        }
+        assert Runtime.init(store, 7200, 1, 0, 1) == 0
+    }
+}
+
+// NFS has no task IDs. Two matching child walks can bridge one parent
+// read only if the next listing fits between the parent's expected files.
+test "anonymous sibling scans require an uninterrupted gap in the parent" {
+    provide { Runtime, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-scan-siblings")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 7200, 1, 1, 1) == 0
+        let root = "0000000000000000000000000000000000000020"
+        let parent = "0000000000000000000000000000000000000030"
+        let first = "0000000000000000000000000000000000000040"
+        let second = "0000000000000000000000000000000000000050"
+        let child = "0000000000000000000000000000000000000060"
+        let recent: [u64; 8] = [0; 8]
+        for snapshot in 201u64..208 {
+            let scope: [u8; 40] = [0; 40]
+            Runtime.mark_listed(root, "", snapshot, 1, std.u64.MAX)
+            Runtime.mark_listed(parent, root, snapshot, 6, 0)
+            for dir in [first.clone(), second.clone()] {
+                Runtime.mark_listed(dir, parent, snapshot, 3, if dir == first { 0 } else { 1 })
+                let _ = Runtime.file_position(dir, snapshot, 0, mut recent, mut scope)
+                let hit = Runtime.file_position(dir, snapshot, 1, mut recent, mut scope)
+                Runtime.file_batch(dir, snapshot, hit.listing, 1, 2, [0, 1], 7, 1)
+                let _ = Runtime.file_position(dir, snapshot, 2, mut recent, mut scope)
+            }
+            let back = Runtime.file_position(parent, snapshot, 2, mut recent, mut scope)
+            assert back.repeated == 1 && back.prior_count == 2
+            Runtime.file_batch(parent, snapshot, back.listing, 2, 4, [0, 2], if snapshot == 202 { 9 } else { 7 }, 1)
+            if snapshot == 203 { Runtime.break_scan() }
+            let width: u64 = if snapshot == 204 { 1 } else if snapshot == 205 { 9 } else { 3 }
+            Runtime.mark_listed(child, parent, snapshot, width, if snapshot == 206 { 5 } else { 3 })
+            if snapshot == 207 { Runtime.mark_listed(first, parent, snapshot, 3, 0) }
+            let hint = Runtime.file_position(child, snapshot, 0, mut recent, mut scope)
+            if snapshot == 201 {
+                assert hint.sibling == 1 && hint.prior_count == 2 && hint.prior_suffix == 7
+                assert std.bytes.eq(scope, parent)
+            } else { assert hint.sibling == 0 && hint.prior_count == 0 }
+            assert Runtime.file_position(child, snapshot, 1, mut recent, mut scope).sibling == 0
+        }
+        assert Runtime.init(store, 7200, 1, 0, 1) == 0
+    }
+}

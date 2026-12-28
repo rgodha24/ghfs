@@ -1,0 +1,81 @@
+namespace bloodfs
+
+test "only small whole blobs that benefit from compression are encoded" {
+    assert saves_blob_space(1024, 896) && !saves_blob_space(1024, 897)
+    assert encode_blob(Vec.filled<u8>(1_023, 42)) is .None
+    assert encode_blob(Vec.filled<u8>(1_024, 42)) is .Some(_)
+    assert encode_blob(Vec.filled<u8>(65_536, 42)) is .Some(_)
+    assert encode_blob(Vec.filled<u8>(65_537, 42)) is .None
+    let binary: Vec<u8> = []
+    for i in 0..64 { binary.push_bytes(std.crypto.sha1("$i")) }
+    assert encode_blob(binary) is .None
+}
+
+test "old raw values and mixed scan batches survive reopening and support slices" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        let raw: Vec<u8> = Vec.filled(65_536, 42)
+        raw[42] = 1
+        let node = Node { mode: 0o100400, oid: blob_oid(raw), size: raw.len() }
+        let key = "blob/${node.oid}/0"
+        cache_put(key, raw)?
+        assert blob_hit(node, key, node.size, 41, 3)? == .Some([42, 1, 42])
+        let blobs: Vec<Vec<u8>> = [raw.clone(), [0, 1, 2]]
+        let blobs = encode_batch(BlobBatch { blobs: move blobs, streams: [.None, .None], pack: [] })
+        assert blobs[0].len() < raw.len() / 8
+        assert blobs[1] == [0, 1, 2]
+        cache_batch([key.clone(), "tiny"], blobs)?
+        cache_open(path)?
+        assert cache_get("tiny")? == .Some([0, 1, 2])
+        assert blob_hit(node, key, node.size, 41, 3)? == .Some([42, 1, 42])
+        assert blob_hit(node, key, node.size, 0, node.size)? == .Some(raw)
+    }
+}
+
+test "a short prefix cannot mask a corrupt compressed value or truncated raw blob" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let raw: Vec<u8> = Vec.filled(4_096, 42)
+        let node = Node { mode: 0o100400, oid: blob_oid(raw), size: raw.len() }
+        let key = "blob/${node.oid}/0"
+        let corrupt = std.compress.deflate.deflate_zlib_level(raw, 1)
+        corrupt[corrupt.len() - 1] ^= 1
+        let wrong = raw.clone()
+        wrong[wrong.len() - 1] ^= 1
+        for bad in [corrupt, std.compress.deflate.deflate_zlib_level(wrong, 1),
+                    std.compress.deflate.deflate_zlib_level(raw[0..4095], 1),
+                    raw.slice(0, 4095), Vec.filled<u8>(4097, 42)] {
+            cache_put(key, bad)?
+            assert blob_hit(node, key, node.size, 0, 3)? is .None
+        }
+        store_blob(key, node.size, raw)?
+        assert cache_get(key)? is .Some(packed) && packed.len() < raw.len()
+        assert blob_hit(node, key, node.size, 0, 3)? == .Some([42, 42, 42])
+    }
+}
+
+test "the last short block of a large file stays raw and must also be complete" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-codec")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let first: Vec<u8> = Vec.filled(BLOCK_BYTES, 1)
+        let tail: Vec<u8> = Vec.filled(8192, 2)
+        let node = Node { mode: 0o100400, size: BLOCK_BYTES + tail.len(), oid: blob_oid(tail) }
+        store_blob("head", node.size, first)?
+        store_blob("tail", node.size, tail)?
+        assert cache_get("head")? == .Some(first.clone())
+        assert cache_get("tail")? == .Some(tail.clone())
+        assert blob_hit(node, "head", BLOCK_BYTES, BLOCK_BYTES - 2, 2)? == .Some([1, 1])
+        assert blob_hit(node, "tail", tail.len(), 4096, 2)? == .Some([2, 2])
+        cache_put("head", first[0..BLOCK_BYTES - 1])?
+        cache_put("tail", std.compress.deflate.deflate_zlib_level(tail, 1))?
+        assert blob_hit(node, "head", BLOCK_BYTES, 0, 1)? is .None
+        assert blob_hit(node, "tail", tail.len(), 0, 1)? is .None
+    }
+}

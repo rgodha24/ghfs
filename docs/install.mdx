@@ -1,54 +1,157 @@
 ---
 title: Install
-description: Get the binary, then run it as a background service.
+description: Install ghfs 0.3.0 on Linux or Apple Silicon macOS and upgrade from a Rust release.
 ---
 
-## Get the binary
-
-<CodeGroup>
-```bash Cargo
-cargo install ghfs --locked
-```
-```bash cargo-binstall
-cargo binstall ghfs
-```
-```bash Homebrew
-brew tap rgodha24/tap
-brew install ghfs
-```
-```bash Shell
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/rgodha24/ghfs/releases/latest/download/ghfs-installer.sh | sh
-```
-```bash Nix
-nix run github:rgodha24/ghfs
-```
-</CodeGroup>
-
-On Nix you probably want the [Home-Manager or NixOS module](/nix) instead.
-
-## Start the service
-
-```bash
-ghfs service install
-ghfs status
-```
-
-This registers a user service (systemd on Linux, launchd on macOS) and starts it. Running it again is safe: it rewrites the service file with the current binary path and restarts the daemon.
+ghfs 0.3.0 ships only the [Blood](https://blood-lang.org/) implementation.
+If you have a 0.2.x service, follow [Upgrading from Rust](#upgrading-from-rust)
+**before replacing its binary** or reusing its mount point.
 
 ## Requirements
 
-- `git` on your `PATH`.
-- **Linux:** `/dev/fuse` and a `fusermount3` (or `fusermount`) helper.
-- **macOS:** nothing extra. ghfs runs its own NFS server on localhost and mounts it with the system `mount_nfs`.
+| Release binary | Runtime requirements |
+| --- | --- |
+| Ubuntu 24.04+ on x86-64 or ARM64 | libcurl4, libfuse3 3.12+, SQLite 3.35+. Mounting needs `/dev/fuse` and `fusermount3`. |
+| macOS 15+ on Apple Silicon | The system libraries and built-in NFS client are enough. |
 
-Run `ghfs doctor` to check.
+There is no Intel Mac or crates.io release for 0.3.0. Git, libgit2 and the
+GitHub CLI are unnecessary at runtime.
 
-## Updating
+On Ubuntu 24.04, install the runtime libraries and installer tools with
 
-After installing a new binary:
-
-```bash
-ghfs service restart
+```sh
+sudo apt-get install ca-certificates curl tar xz-utils libcurl4t64 libfuse3-3 libsqlite3-0 fuse3
 ```
 
-If the binary moved, run `ghfs service install` instead.
+## Shell installer
+
+Install the latest release in `~/.local/bin` and add it to your current shell.
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/rgodha24/ghfs/releases/latest/download/ghfs-installer.sh | sh
+export PATH="${GHFS_INSTALL_DIR:-$HOME/.local/bin}:$PATH"
+ghfs --version
+```
+
+To choose another directory, run `export GHFS_INSTALL_DIR="$HOME/bin"`
+before the installer. The script checks the archive's SHA-256 and runs the
+downloaded executable's version check before replacing an existing binary.
+Add the same `PATH` setting to your shell profile if needed.
+
+## Homebrew
+
+```sh
+brew install rgodha24/tap/ghfs
+ghfs --version
+```
+
+## Nix
+
+The default flake package builds ghfs with Blood. To install it in your profile, run
+
+```sh
+nix profile add github:rgodha24/ghfs
+```
+
+To try a command without changing your profile, run
+
+```sh
+nix run github:rgodha24/ghfs -- ls octocat/Hello-World
+```
+
+From a checkout, `nix build` produces `./result/bin/ghfs`.
+The flake pins the compiler and libraries. See
+[Nix services](/nix) for Home Manager and NixOS configuration.
+
+## Native build
+
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22).
+On Linux the Blood compiler needs glibc 2.27+ and a recent CPU. The CPU
+requirements also apply when building from source with Nix.
+
+| Linux architecture | Minimum build host |
+| --- | --- |
+| x86-64 | Intel Haswell or AMD Zen |
+| ARM64 | AWS Graviton2 or Raspberry Pi 5 |
+
+For a native Linux build you also need Clang 16+, Make, SQLite 3.35+,
+libcurl, libfuse 3.12+ and their headers. On Ubuntu 24.04, install them with
+
+```sh
+sudo apt-get install clang make libsqlite3-dev libcurl4-openssl-dev fuse3 libfuse3-dev
+```
+
+On Apple Silicon macOS 15 or later, install Xcode Command Line Tools with
+`xcode-select --install`. From the repository root, run
+
+```sh
+make
+make install
+~/.local/bin/ghfs --version
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The default install prefix is `~/.local`. Set `PREFIX` to change it.
+The Blood compiler is pre-alpha.
+
+## Upgrading from Rust
+
+1. Stop the old daemon. If you used `ghfs service install`, run
+   `ghfs service uninstall` **with the 0.2.x binary** while it is still installed.
+   For a Nix-managed service, stop the old unit, update the flake input and
+   remove any legacy package override in your [Nix configuration](/nix).
+2. Install 0.3.0 using one of the methods above. Check that `ghfs --version`
+   prints `ghfs 0.3.0 (Blood)`. If you see an older version, use `command -v ghfs`
+   to check which executable your shell selected.
+3. Run `ghfs ls octocat/Hello-World` to check a direct read. Start the
+   [foreground mount](#mount) with `ghfs mount` or enable your updated Nix
+   service. Run only one instance per mount point.
+
+The mounted paths are unchanged. The new cache starts empty under `v4/`.
+Older caches stay on disk outside the new 50 GiB default limit until you
+explicitly remove them.
+
+## Reclaim disk space
+
+Stop old daemons first. Run `ghfs prune --dry-run` to list the paths and
+their sizes before cleanup. The command checks one cache parent per invocation.
+Use `ghfs prune --dry-run --json` to inspect the same plan in a script.
+
+| Command | Effect |
+| --- | --- |
+| `ghfs prune [--dry-run] [--json]` | Clears the current cache and removes recognized `v2/`, `v3/` and earlier ghfs cache data unless you specify `--dry-run`. |
+| `ghfs cache prune` | Clears only the current `v4/` cache. |
+
+Both commands preserve the durable limit and active GitHub cooldowns.
+Cleared files must be downloaded again before they are available offline.
+Normal use automatically evicts older entries to stay within the
+[disk budget](/configuration#disk-budget).
+
+The cache parent comes from `GHFS_CACHE_DIR`, then `$XDG_CACHE_HOME/ghfs`.
+The platform fallback is `~/.cache/ghfs` on Linux or `~/Library/Caches/ghfs`
+on macOS. Set `GHFS_CACHE_DIR` to the parent containing the version directories.
+
+On macOS, if you set `XDG_CACHE_HOME`, the Rust service may have used
+`~/Library/Caches/ghfs` while 0.3.0 uses your XDG directory. Preview that
+older location separately.
+
+```sh
+GHFS_CACHE_DIR="$HOME/Library/Caches/ghfs" ghfs prune --dry-run
+```
+
+After reviewing the paths, repeat the same command without `--dry-run` to
+clear the listed data. The override applies only to that command.
+
+## Mount
+
+Run `ghfs mount` in the foreground and use Ctrl-C to unmount. On NixOS, put
+`/run/wrappers/bin` first on `PATH` so the system `fusermount3` wrapper takes
+precedence. The Linux default `/mnt/github` must be an empty directory you can
+mount on. For an isolated test, use a directory under your home.
+
+```sh
+ghfs mount "$HOME/github"
+```
+
+The macOS default is `/tmp/ghfs`. Both platforms refuse to hide a nonempty
+directory. See [usage](/usage) for browsing repositories and searching files.

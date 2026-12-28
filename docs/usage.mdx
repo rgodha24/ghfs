@@ -1,40 +1,108 @@
 ---
 title: Usage
-description: How paths map to repos and refs.
+description: Open a repository by path, choose a ref and work offline.
 ---
 
-The mount root is `/mnt/github` on Linux and `/tmp/ghfs` on macOS.
+The default mount root is `/mnt/github` on Linux and `/tmp/ghfs` on macOS.
+Run `ghfs mount` in one terminal and access repositories from another.
 
-| Path | What you get |
-| --- | --- |
-| `/<owner>/<repo>` | The repo's default branch |
-| `/by-ref/<owner>/<repo>/<ref>` | A branch, tag, or full commit id |
-
-```bash
+```sh
 ls /mnt/github/facebook/react
+cat /mnt/github/facebook/react/package.json
+ls /mnt/github/by-ref/facebook/react
 cat /mnt/github/by-ref/facebook/react/v18.2.0/package.json
-ls /mnt/github/by-ref/facebook/react/main/packages
 ```
 
-Everything is read-only.
+## Path rules
 
-## Freshness
+| Path inside the mount | Resolves to |
+| --- | --- |
+| `OWNER/REPO` | Default branch |
+| `by-ref/OWNER/REPO` | Available branches and tags |
+| `by-ref/OWNER/REPO/REF` | Named branch, tag or full 40-digit Git commit ID |
+| `by-ref/OWNER/REPO/feature%2Ffix` | Branch or tag named `feature/fix` |
+| `by-ref/OWNER/REPO/release%25` | Branch or tag named `release%` |
 
-The default branch's HEAD is cached. Stale values are served immediately and refreshed in the background, so only your very first visit to a repo waits on the network. To pull the latest commit right now:
+Only the ref component uses percent encoding. File and directory names are
+literal. Owner and repository names are case insensitive. Ref and file names
+preserve case. If a branch and a tag have the same short name, the branch wins.
+Use `refs%2Ftags%2FNAME` to select the tag explicitly.
 
-```bash
-ghfs sync facebook/react
+Git can also tag a tree or a file. Those tag names may appear in the listing.
+Only tags that resolve to commits can be opened as snapshots. A previously
+unknown tag target needs one online verification before you can use it offline.
+
+The root and owner directories show names discovered in the cache. Type the
+full path to open a repository you have never visited. An empty listing at the
+root is not a list of all GitHub accounts.
+
+The mount is read-only. Executable bits and symbolic links are preserved.
+Treat a repository as untrusted source code. Normal symlink resolution by the
+operating system can leave the mount. Submodules appear as empty files and are
+never checked out. GHFS reads the Git objects and does not fetch Git LFS
+assets separately.
+
+Older owner and repository names can continue to work after a transfer.
+If GitHub returns a permanent move to the same resource under a numeric
+repository ID, ghfs can request that ID on the same API host. Use the current
+name if GitHub no longer recognizes an old one.
+
+## Searching
+
+Use the mounted path directly. A subdirectory or an extension filter gives
+ghfs a chance to skip unrelated files. The second query can reuse data from
+the first, even after a remount.
+
+```sh
+repo=/mnt/github/BurntSushi/ripgrep
+rg --files "$repo/crates"
+rg -g '*.rs' 'RegexMatcher' "$repo/crates"
+rg -g '*.rs' 'RegexMatcherBuilder' "$repo/crates"
+grep -rn --include='*.rs' 'RegexMatcher' "$repo/crates"
 ```
 
-## Speed
+Ripgrep may check for ignore files all the way up to the mount root.
+At `/mnt/github/OWNER` those names could be actual repositories. A cold
+search may therefore make three extra Git requests. Confirmed misses for
+these names are cached for up to five minutes. Use `ghfs refresh OWNER/REPO`
+to discover a new repo under a previously missing name immediately.
 
-The first read of a directory fetches all of its files in one batch, and listing a directory prefetches its subtree in the background. After that, reads come from the local cache and don't touch the network.
+If you want to skip parent and VCS ignore rules, use
+`rg --no-ignore-parent --no-ignore-vcs PATTERN PATH`. This still reads
+`.ignore` and `.rgignore` within the search path. It can change the set of
+matches. For a metadata-only traversal use `find PATH -type f` or
+`rg --files --no-ignore PATH`. Ripgrep skips hidden paths by default.
 
-## Using it with agents
+## Freshness and pinning
 
-Point your agent at the mount and tell it to read library source from there, e.g. in `AGENTS.md`:
+ghfs normally reuses a branch or tag for five minutes. A mounted path can serve
+a cached snapshot immediately while the mount checks an expired name in the
+background. Direct commands check expired names synchronously. Files already
+open continue to read their original commit when a branch moves.
 
-```md
-Read source for any public GitHub repo at /mnt/github/<owner>/<repo>.
-Use it to check API signatures and find example code.
+```sh
+ghfs refresh facebook/react
+ghfs refresh facebook/react --ref main
+sha=$(ghfs refresh facebook/react)
+cat "/mnt/github/by-ref/facebook/react/$sha/package.json"
 ```
+
+A full commit ID pins a snapshot. A tag can move, even if it usually stays at
+one commit. Names cached by the operating system may take a few seconds to
+reflect a refresh.
+
+## Lazy reads and offline use
+
+Listing a directory fetches metadata. Opening a file for reading fetches the
+required blocks. A sustained sequence of reads can batch nearby small files.
+When the budget fills, ghfs can evict both metadata and file contents.
+
+```sh
+ghfs cat octocat/Hello-World/README
+ghfs cat octocat/Hello-World/README --offline
+ghfs ls octocat/Hello-World --offline
+```
+
+Use `ghfs mount --offline` to expose only cached data through the filesystem.
+Missing directory pages, file lengths or byte ranges fail locally. Listing a
+repository alone does not make all its files available offline.

@@ -1,0 +1,64 @@
+/// One Git tree represents a single directory. It has object IDs but no
+/// lengths, so listing it never needs to download file contents.
+namespace bloodfs
+
+priv fn root_tree_id(repo: str, oid: str) -> str needs { Storage, Http, Runtime } fails { Fault } {
+    if cache_read("commit-tree/$repo/$oid", 0, 41)? is .Some(bytes) {
+        let cached = std.text.from_utf8(bytes) ?? ""
+        if object_id(cached) { return cached }
+    }
+    let (commit, tree) = fetch_commit(repo, oid)?
+    if commit != oid { fail bad_pack() }
+    tree
+}
+
+// Each record is an octal mode, one space, a NUL-terminated filename and
+// exactly 20 binary ID bytes. Names may contain spaces and newlines.
+priv fn git_entries(data: [u8]) -> Vec<Entry> fails { Fault } {
+    if data.len > TREE_BYTES { fail tree_limit() }
+    // A record needs at least 28 bytes and one NUL. Binary IDs can
+    // contain NULs too, so enforce the real count while parsing.
+    let hint = std.num.min(data.len / 28, std.bytes.count_byte(data, 0))
+    let entries = Vec.with_capacity<Entry>(std.num.min(100_000, hint))
+    let zero: [u8; 20] = [0; 20]
+    let pos: u64 = 0
+    while pos < data.len {
+        if entries.len() == 100_000 { fail tree_limit() }
+        let space = std.bytes.find_byte(data, pos, data.len, ' ')
+        if space == data.len || space - pos > 6 { fail invalid_tree() }
+        let value = std.bytes.to_str(data[pos..space]) ?? fail invalid_tree()
+        let (mode, size): (u32, u64) = match value {
+            "40000" => (DIR_MODE, 0),
+            "100644" | "100664" => (0o100400, UNKNOWN_SIZE),
+            "100755" => (0o100500, UNKNOWN_SIZE),
+            "120000" => (LINK_MODE, UNKNOWN_SIZE),
+            "160000" => (0o100400, 0),
+            _ => fail invalid_tree(),
+        }
+        let end = std.bytes.find_byte(data, space + 1, data.len, 0)
+        if data.len - end < 21 || end - space > 256 { fail invalid_tree() }
+        let name = file_name_from_bytes(data[space+1..end])
+        let id = data[end+1..end+21]
+        if !valid_file_name(name) || std.bytes.eq(id, zero) { fail invalid_tree() }
+        let oid = std.enc.hex_str(id)
+        entries.push(Entry { name: move name, mode, size, oid: move oid })
+        pos = end + 21
+    }
+    entries
+}
+
+priv fn decode_git_tree(pack: [u8], wanted: str) -> Vec<Entry> fails { Fault } {
+    let objects = unpack_objects(pack, .Tree)?
+    if objects[0].oid != wanted { fail bad_pack() }
+    git_entries(objects[0].bytes)?
+}
+
+priv fn git_tree(repo: str, oid: str, root: bool) -> Tree needs { Storage, Http, Runtime } fails { Fault } {
+    if !object_id(oid) { fail invalid("expected a full Git object ID") }
+    let wanted = if root { root_tree_id(repo, oid)? } else { oid.clone() }
+    let pack = metadata_pack(repo, wanted, false)?
+    let entries = decode_git_tree(pack, wanted)?
+    // Match the Trees endpoint's convention. The root is addressed by the
+    // commit ID and nested pages by their individual tree IDs.
+    Tree { sha: oid.clone(), entries: move entries }
+}

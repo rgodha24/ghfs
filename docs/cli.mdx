@@ -1,25 +1,63 @@
 ---
-title: CLI
-description: Every ghfs command.
+title: Commands
+description: Mount, inspect files and manage the shared cache.
 ---
 
-| Command | Does |
+| Command | Behavior |
 | --- | --- |
-| `ghfs status` | Daemon status, cached repos, pending syncs, open files |
-| `ghfs sync <owner/repo>` | Fetch the latest default-branch commit now |
-| `ghfs gc` | Drop cached file contents unused for a week |
-| `ghfs doctor` | Check dependencies |
-| `ghfs daemon` | Run the daemon in the foreground (for service managers) |
+| `ghfs mount [DIR]` | Run a foreground read-only mount until Ctrl-C or unmount |
+| `ghfs ls [OWNER/REPO[/PATH]]` | List one directory |
+| `ghfs stat OWNER/REPO[/PATH]` | Show type, byte count and Git identity |
+| `ghfs cat OWNER/REPO/PATH` | Stream raw file bytes to stdout |
+| `ghfs refresh OWNER/REPO` | Revalidate a branch or tag immediately and print its resolved commit |
+| `ghfs cache` | Show cache directory, disk use, configured limit, item count and active cooldowns |
+| `ghfs cache limit SIZE` | Save a new ceiling and evict entries until it fits |
+| `ghfs prune [--dry-run]` | Clear v4 and recognized older caches under the selected cache parent |
+| `ghfs cache prune` | Clear only the current v4 cache |
 
-## `ghfs service`
+`ls`, `stat`, `cat` and `refresh` accept `--ref NAME`. Specify a slash in the
+ref directly, for example `--ref topic/fix`. A full commit is immutable and
+cannot be refreshed. Inside mounted paths use `topic%2Ffix`.
 
-| Command | Does |
-| --- | --- |
-| `install [--no-start]` | Install the user service and start it |
-| `uninstall` | Stop and remove the service |
-| `start` / `stop [--force]` | Start or stop it. `--force` kills processes holding files open under the mount |
-| `restart` | Restart (picks up a new binary) |
-| `status` | Service manager status |
-| `logs` | Tail daemon logs |
+You can also pass absolute paths below `/mnt/github` or the configured mount
+root. On macOS both `/tmp/ghfs` and `/private/tmp/ghfs` work with the default
+settings. A positional directory in `ghfs mount DIR` applies to that process
+alone. Set `GHFS_MOUNT_POINT` in other shells to use absolute paths under a
+custom root, or use `OWNER/REPO/PATH` from any shell.
 
-`ghfs daemon` doesn't daemonize itself. Use `ghfs service` or your own systemd/launchd unit.
+```sh
+ghfs ls facebook/react/packages --ref v18.2.0
+ghfs stat facebook/react/package.json --json
+ghfs cat facebook/react/package.json --offset 10 --length 120
+ghfs refresh facebook/react
+ghfs cache limit 50g
+ghfs cache --json
+ghfs prune --dry-run --json
+```
+
+Use `--offline` with `mount`, `ls`, `stat` or `cat` to forbid network access.
+An absent block or directory fails locally. Use `--json` with `ls`, `stat` and
+all cache operations, including `prune`. In `ghfs cache --json`, `retry_at`
+maps endpoints on cooldown to Unix seconds.
+When ghfs switches to Git to save REST requests for other tools,
+`rest_reserve_until` gives the Unix time when it can use REST again. Otherwise
+this field is zero. A Git-only listing returns `null` for an unknown file
+length. Use `stat` to resolve an individual file's exact size.
+
+Stop any pre-0.3 daemon before running `ghfs prune`. Use `--dry-run` to
+preview the targets without creating or changing a cache. The JSON report
+includes the parent `directory`, the `dry_run` flag and each target's relative
+`path` and `bytes` before cleanup. These are logical sizes. Both commands
+keep the small v4 policy database with your quota and active GitHub pauses.
+See [reclaiming disk space](/install#reclaim-disk-space) for older locations.
+
+Plain `ls` emits the original filename bytes. Git file and directory names can
+contain bytes outside UTF-8. For such an entry, JSON `ls` returns `name: null`
+and the original bytes as lowercase hexadecimal in `name_hex`. JSON `stat`
+does the same with `path` and `path_hex` for the repository-relative path.
+
+For a symlink `ghfs cat` writes the stored link text. The operating system
+follows the link normally when reading through the mount.
+
+A successful command exits with code 0. Operational failures use 1 and invalid
+arguments use 2. Diagnostics go to stderr.

@@ -1,0 +1,180 @@
+/// A search tool may inspect ignore files before opening any source files.
+/// Only use rule bytes already in the cache, and only to narrow speculation.
+/// The client's own matcher still decides which paths to open.
+namespace bloodfs
+
+priv struct ScanExclude {
+    prefix: str
+    suffix: str = ""
+    exact: bool = false
+    negated: bool = false
+    approximate: bool = false
+    bypassed: bool = false
+}
+
+priv struct ScanScope {
+    root: str = ""
+    excludes: Vec<ScanExclude> = []
+    hidden: bool = false
+    limited: bool = false
+}
+
+priv fn ignore_file(name: str) -> bool {
+    name == ".ignore" || name == ".rgignore" || name == ".gitignore"
+}
+
+// Overestimate exclusions by testing the last component at any depth.
+// Wildcards, character classes and brace alternatives keep only their outer literals.
+// A parser limit restricts read-ahead to a few nearby names.
+priv fn add_excludes(mut scope: ScanScope, data: str) -> bool {
+    let bom = data.len() >= 3 && data.byte(0) == 239 && data.byte(1) == 187 && data.byte(2) == 191
+    let initial = true
+    for raw in data.split_views("\n") {
+        let start: u64 = if bom && initial { 3 } else { 0 }
+        initial = false
+        if raw.len() == start || raw.byte(start) == '#' { continue }
+        let negated = raw.byte(start) == '!'
+        let from = if negated { start + 1 } else { start }
+        let end = raw.len()
+        if end > from && raw.byte(end-1) == '\r' { end -= 1 }
+        // A leading space is significant. Only unescaped trailing spaces
+        // can be removed without changing the file name.
+        while end > from && raw.byte(end-1) == ' ' {
+            if end > from + 1 && raw.byte(end-2) == '\\' { break }
+            end -= 1
+        }
+        if end == from { continue }
+        if scope.excludes.len() >= 256 { return false }
+        let line = raw[from..end].clone()
+        let path = line.strip_suffix("/") ?? line.clone()
+        // "vendor/**" excludes the branch, not every file outside it.
+        if path.ends_with("/**") { path = path[0..path.len()-3].clone() }
+        else if path.ends_with("/*") { path = path[0..path.len()-2].clone() }
+        let name = std.path.file_name(path) ?? return false
+        if name.starts_with("\\#") || name.starts_with("\\!") { name = name[1..name.len()].clone() }
+        if name.contains("\\") { return false }
+        let first = name.len()
+        let last: u64 = 0
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if c == '?' || c == '*' || c == '[' || c == '{' {
+                first = std.num.min(first, i)
+                last = i
+            } else if (c == ']' || c == '}') && first < i { last = i }
+        }
+        if first < name.len() {
+            scope.excludes.push(ScanExclude {
+                prefix: name[0..first].clone(), suffix: name[last+1..name.len()].clone(),
+                negated, approximate: first != last || name.byte(first) != '*',
+            })
+        } else {
+            scope.excludes.push(ScanExclude { prefix: move name, exact: true, negated })
+        }
+    }
+    true
+}
+
+priv fn excluded(rule: ScanExclude, name: str) -> bool {
+    if rule.exact { name == rule.prefix }
+    else { name.starts_with(rule.prefix) && name.ends_with(rule.suffix) }
+}
+
+priv fn predictable(scope: ScanScope, name: str) -> bool {
+    if name.starts_with(".") != scope.hidden || name.starts_with("\0") || ignore_file(name) { return false }
+    for rule in scope.excludes {
+        if !rule.negated && !rule.bypassed && excluded(rule, name) { return false }
+    }
+    true
+}
+
+// GNU grep and rg --no-ignore can ask for the very names the rule excludes.
+// Two matching reads are evidence for discarding just that rule in this
+// folder. An explicit '!' exception could explain those same two accesses.
+priv fn check_exceptions(mut scope: ScanScope, parent: str, prior: u64, name: str)
+    needs { Storage } fails { Fault } {
+    if predictable(scope, name) { return }
+    let .Some(rows) = cached_children(parent, prior, 1)? else { return }
+    if rows.len() != 1 { return }
+    for rule in scope.excludes {
+        if rule.negated && (excluded(rule, name) || excluded(rule, rows[0].name)) { return }
+    }
+    for rule in mut scope.excludes {
+        if !rule.approximate && excluded(rule, name) && excluded(rule, rows[0].name) {
+            rule.bypassed = true
+            scope.root = ""
+        }
+    }
+}
+
+// Even an unlisted parent can supply rules, and the kernel may satisfy a
+// second read without calling the daemon. Follow the pinned path in local
+// pages when planning a pack. An unread marker limits the recursive scope
+// to the branch the caller actually entered.
+priv fn scan_scope(node: Node, root: [u8]) -> Option<ScanScope> needs { Storage } fails { Fault } {
+    if std.bytes.count_byte(node.path, '/') > 16 { return .Some(ScanScope { limited: true }) }
+    let scope = ScanScope {}
+    let oid = node.commit.clone()
+    let remaining: u64 = SMALL_FILE
+    for part in node.path.split_views("/") {
+        let key = if oid == node.commit { root_key(node.repo, oid) } else { page_key(node.repo, oid) }
+        if std.bytes.eq(root, oid) { scope.root = oid.clone() }
+        let barrier = false
+        for marker in [".ignore", ".rgignore", ".gitignore"] {
+            let child = cached_child(key, marker) catch {
+                e => { if e.code == std.os.ENOENT { continue }; fail e }
+            }
+            let .Some((_, rule)) = child else { return .None }
+            if rule.size == 0 { continue }
+            if rule.mode == DIR_MODE || rule.mode == LINK_MODE { barrier = true; continue }
+            let blob = "blob/${rule.oid}/0"
+            let size = if rule.size != UNKNOWN_SIZE { rule.size } else { cached_length("length/${rule.oid}")? ?? UNKNOWN_SIZE }
+            if size > remaining {
+                if cache_read(blob, 0, 0)? is .Some(_) { scope.limited = true }
+                barrier = true
+                continue
+            }
+            let file = Node { mode: rule.mode, size, oid: rule.oid.clone() }
+            let .Some(bytes) = blob_hit(file, blob, size, 0, size)? else { barrier = true; continue }
+            remaining -= size
+            let text = std.bytes.to_str(bytes) catch {
+                std.Malformed { .. } => { scope.limited = true; continue }
+            }
+            if !add_excludes(mut scope, text) { scope.limited = true }
+        }
+        if oid == node.parent {
+            if barrier { scope.root = "" }
+            return .Some(move scope)
+        }
+        // Entering an excluded directory for a negated path does not
+        // make the rest of the directory eligible. The normal two-read
+        // check can still detect an explicit search of the entire folder.
+        if (scope.excludes.any { rule => !rule.negated && excluded(rule, part) }) {
+            scope.excludes.push(ScanExclude { prefix: "" })
+            scope.root = ""
+        }
+        let .Ok(.Some((_, child))) = try cached_child(key, part) else { return .None }
+        if child.mode != DIR_MODE { return .None }
+        oid = move child.oid
+        if barrier && !scope.root.is_empty() { scope.root = oid.clone() }
+    }
+    .None
+}
+
+test "cached rules only narrow speculative file selection" {
+    let scope = ScanScope {}
+    assert add_excludes(mut scope, "# build output\r\n/target\n*.o\nsrc/excluded*.rs\n!keep.rs\nnode_modules/\n")
+    assert predictable(scope, "main.rs") && predictable(scope, "keep.rs") && predictable(scope, "excluded.js")
+    assert !predictable(scope, "excluded.rs") && !predictable(scope, "excluded123.rs")
+    assert !predictable(scope, "file.o") && !predictable(scope, "node_modules")
+    assert !predictable(scope, "target") && predictable(scope, "target.rs") && !predictable(scope, ".ignore")
+    assert add_excludes(mut scope, "test[1-3].rs\n[Bb]uild/\ntest?.js\n\\#tmp\n space*.rs  \r\n")
+    assert !predictable(scope, "test2.rs") && !predictable(scope, "test3.js")
+    assert !predictable(scope, "Build") && !predictable(scope, "#tmp")
+    assert !predictable(scope, " space1.rs") && predictable(scope, "space1.rs")
+    assert add_excludes(mut scope, "λ😀\n🎯*.rs\n")
+    assert !predictable(scope, "λ😀") && !predictable(scope, "🎯a.rs")
+    assert add_excludes(mut scope, "vendor/**\noutput/*\n!Cargo.lock\n")
+    assert !predictable(scope, "vendor") && !predictable(scope, "output") && predictable(scope, "main.rs")
+    assert add_excludes(mut scope, "auto{one,two}*.ts\n{no*,never*}.rs\n")
+    assert !predictable(scope, "autotwo.ts") && !predictable(scope, "no01.gen.rs") && predictable(scope, "main.ts")
+}

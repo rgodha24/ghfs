@@ -1,0 +1,634 @@
+namespace bloodfs
+
+test "NFS handles keep separate payloads through replacement and eviction" {
+    provide { NfsMemory } {
+        // Four keys per set, spread across all 1,024 sets. The high
+        // bits distinguish keys with the same low ten bits.
+        let key: [u8; 16] = [0; 16]
+        let data: [u8; 1025] = [91; 1025]
+        let out: [u8; 1024] = [0; 1024]
+        for i in 0u64..4096 {
+            key[0] = (i / 256).to_u8()
+            key[1] = (i % 256).to_u8()
+            data[0] = key[0]
+            data[1023] = key[1]
+            NfsMemory.put(key, data[0..1024])
+        }
+        for i in 0u64..4096 {
+            key[0] = (i / 256).to_u8()
+            key[1] = (i % 256).to_u8()
+            assert NfsMemory.get(key, mut out) == 1024
+            assert out[0] == key[0] && out[1023] == key[1] && out[1] == 91
+        }
+        key[0] = 0
+        key[1] = 0
+        NfsMemory.put(key, "short")
+        NfsMemory.put(key, data)
+        assert NfsMemory.get(key, mut out[0..4]) == 0
+        assert NfsMemory.get(key, mut out) == 5 && std.bytes.eq(out[0..5], "short")
+        // A fifth key for set zero replaces the least recently used one.
+        key[0] = 16
+        NfsMemory.put(key, "replacement")
+        assert NfsMemory.get(key, mut out) == 11 && std.bytes.eq(out[0..11], "replacement")
+        key[0] = 4
+        assert NfsMemory.get(key, mut out) == 0
+        key[0] = 0
+        assert NfsMemory.get(key, mut out) == 5 && std.bytes.eq(out[0..5], "short")
+    }
+}
+
+priv fn rpc_request(program: u32, op: u32, uid: u32, args: [u8]) -> std.bytes.Bytes {
+    let cred = std.bytes.Bytes.new()
+    cred.push_u32_be(0)
+    xdr_write(mut cred, "mac")
+    cred.push_u32_be(uid)
+    cred.push_u32_be(20)
+    cred.push_u32_be(0)
+    let call = std.bytes.Bytes.new()
+    call.push_u32_be(42)
+    call.push_u32_be(0)
+    call.push_u32_be(2)
+    call.push_u32_be(program)
+    call.push_u32_be(3)
+    call.push_u32_be(op)
+    call.push_u32_be(1)
+    xdr_write(mut call, cred)
+    call.push_u64_be(0)
+    call.push_bytes(args)
+    call
+}
+
+priv fn nfs_probe(call: [u8]) -> Vec<u8>
+    needs { Storage, Http, Runtime, NfsMemory } {
+    let out: [u8; 512] = [0; 512]
+    let n = rpc(call, mut out, 501, 20, 10)
+    std.slice.to_vec(out[0..n])
+}
+
+test "NFS XDR handles padding, truncation and hostile lengths" {
+    let buf = std.bytes.Bytes.new()
+    xdr_write(mut buf, "hello")
+    buf.push_u64_be(0x0102030405060708)
+    buf.push_u32_be(std.u32.MAX)
+    assert buf.len() == 24
+    let r = std.bytes.Reader.new(buf)
+    assert std.bytes.eq(xdr_read(mut r, 5)?, "hello")
+    assert xdr_long(mut r)? == 0x0102030405060708
+    assert (try xdr_read(mut r, 400)).is_err()
+    assert (try xdr_word(mut r)).is_err()
+    for n in 0..12 {
+        let short = std.bytes.Reader.new(buf.view_of()[0..n])
+        assert (try xdr_read(mut short, 5)).is_err()
+    }
+}
+
+test "MOUNT returns a root handle and NFS checks the UNIX uid" {
+    provide { Storage, Http, Runtime, NfsMemory } {
+        let args = std.bytes.Bytes.new()
+        xdr_write(mut args, "/")
+        let mount = nfs_probe(rpc_request(MOUNT_PROGRAM, 1, 501, args))
+        assert mount.len() == 44 && std.bytes.load_u32_be(mount, 24) == 0
+        let root = mount[28..36]
+        assert std.bytes.load_u32_be(root, 0) == 2 && root[4] == 1 && root[5] == '/'
+        for uid in [0u32, 501u32] {
+            let attr = nfs_probe(rpc_request(NFS_PROGRAM, 1, uid, root))
+            assert attr.len() == 112 && std.bytes.load_u32_be(attr, 24) == 0
+            assert std.bytes.load_u32_be(attr, 28) == 2
+            assert std.bytes.load_u32_be(attr, 32) == (DIR_MODE & 0o7777)
+            assert std.bytes.load_u32_be(attr, 40) == 501
+        }
+        let denied = nfs_probe(rpc_request(NFS_PROGRAM, 1, 502, root))
+        assert denied.len() == 20 && std.bytes.load_u32_be(denied, 8) == 1
+        assert std.bytes.load_u32_be(denied, 16) == 5
+        let malformed = nfs_probe(rpc_request(NFS_PROGRAM, 1, 501, ""))
+        assert malformed.len() == 24 && std.bytes.load_u32_be(malformed, 20) == 4
+    }
+}
+
+test "NFS refuses mutation and malformed handles before consulting the VFS" {
+    provide { Storage, Http, Runtime, NfsMemory } {
+        for op in [2u32, 7, 8, 9, 10, 11, 12, 13, 14, 15, 21] {
+            let reply = nfs_probe(rpc_request(NFS_PROGRAM, op, 501, ""))
+            assert std.bytes.load_u32_be(reply, 24) == 30
+            let size: u64 = if op == 14 { 44 } else if op == 15 { 40 } else { 36 }
+            assert reply.len() == size
+        }
+        let bad = std.bytes.Bytes.new()
+        xdr_write(mut bad, [1, '/', '.', '.'])
+        let reply = nfs_probe(rpc_request(NFS_PROGRAM, 1, 501, bad))
+        assert std.bytes.load_u32_be(reply, 24) == 10001
+        assert nfs_access(nfs_directory()) == 0x23
+        assert nfs_access(Node { mode: 0o100400, size: 60 }) == 1
+        assert nfs_access(Node { mode: 0o100500, size: 60 }) == 0x21
+    }
+}
+
+test "NFS file identities preserve snapshots, aliases and long filenames" {
+    provide { Storage, NfsMemory } {
+        let file = Node { mode: 0o100400, size: 10 }
+        let short = "01234567890123456789012345678901234567890123456"
+        let first = nfs_file_handle("a", short, file)?
+        assert first.len() == 64 && first[0] == 3
+        let long = nfs_file_handle("a", "$short-more", file)?
+        assert long.len() == 64 && long[0] == 4
+        assert nfs_fileid(first) != nfs_fileid(long)
+        assert nfs_fileid(first) != nfs_fileid(nfs_file_handle("b", short, file)?)
+        assert nfs_fileid(first) == nfs_fileid(nfs_file_handle("a", short, file)?)
+        assert nfs_dir_handle("/owner/repo/$short/$short", false)?.len() == 17
+    }
+}
+
+test "NFS short file handles can reconstruct exact commits without any cache" {
+    let commit = "0000000000000000000000000000000000000001"
+    let name = "1234567890123456789012345678901234"
+    let node = Node { mode: 0o100400, size: 10, repo: "o/r", path: "test/$name", commit: commit.clone() }
+    let prefix = "/by-ref/o/r/$commit/test"
+    let first = nfs_file_handle(prefix, name, node)?
+    assert first.len() == 64 && first[0] == 5
+    assert nfs_inline_path(first)? == "$prefix/$name"
+    assert (try nfs_inline_path(first[0..25])).is_err()
+    node.commit = "0000000000000000000000000000000000000002"
+    let second = nfs_file_handle("/by-ref/o/r/${node.commit}/test", name, node)?
+    assert nfs_fileid(first) != nfs_fileid(second)
+    node.path.push("x")
+    assert nfs_file_handle(prefix, "${name}x", node)?[0] == 3
+    first[22] = '.'
+    assert (try nfs_inline_path(first)).is_err()
+}
+
+test "NFS READ returns empty data past EOF and for zero-length requests" {
+    provide { Storage, Http, Runtime, NfsMemory } {
+        let node = Node { mode: 0o100400, size: 10, repo: "o/r", path: "a",
+            commit: "0000000000000000000000000000000000000003" }
+        let fh = nfs_file_handle("", "a", node)?
+        nfs_remember(fh, node)
+        for offset in [0u64, 10u64, std.u64.MAX] {
+            let args = std.bytes.Bytes.new()
+            xdr_write(mut args, fh)
+            args.push_u64_be(offset)
+            args.push_u32_be(if offset == 0 { 0 } else { std.u32.MAX })
+            let reply = nfs_probe(rpc_request(NFS_PROGRAM, 6, 501, args))
+            assert reply.len() == 128 && std.bytes.load_u32_be(reply, 24) == 0
+            assert std.bytes.load_u32_be(reply, 116) == 0
+            assert std.bytes.load_u32_be(reply, 120) == (if offset == 0 { 0 } else { 1 })
+            assert std.bytes.load_u32_be(reply, 124) == 0
+        }
+    }
+}
+
+test "NFS READ spans cached blocks, pads EOF and discards a partial failed reply" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 7200, 1, 0, 1) == 0
+        cache_open(std.path.join(store, "cache.db"))?
+        let node = Node { mode: 0o100400, size: BLOCK_BYTES + 3, repo: "o/r", path: "data",
+            commit: "0000000000000000000000000000000000001000",
+            oid: "0000000000000000000000000000000000001001" }
+        let fh = nfs_file_handle("", "data", node)?
+        nfs_remember(fh, node)
+        let args = std.bytes.Bytes.new()
+        xdr_write(mut args, fh)
+        args.push_u64_be(BLOCK_BYTES - 2)
+        args.push_u32_be(100)
+        let call = rpc_request(NFS_PROGRAM, 6, 501, args)
+        cache_put("blob/${node.oid}/0", Vec.filled<u8>(BLOCK_BYTES, 'x').view_of())?
+        let tail = "blob/${node.oid}/$BLOCK_BYTES"
+        cache_put(tail, "abc")?
+        let reply = nfs_probe(call)
+        assert reply.len() == 136 && std.bytes.load_u32_be(reply, 24) == 0
+        assert std.bytes.load_u32_be(reply, 116) == 5 && std.bytes.load_u32_be(reply, 120) == 1
+        assert std.bytes.load_u32_be(reply, 124) == 5
+        assert std.bytes.eq(reply[128..136], "xxabc\0\0\0")
+        cache_put(tail, "ab")?
+        let failed = nfs_probe(call)
+        assert failed.len() == 32 && std.bytes.load_u32_be(failed, 24) == 5
+    }
+}
+
+priv fn nfs_page_args(fh: [u8], cookie: u64, verifier: u64, count: u32, dirs: u32) -> Vec<u8> {
+    let args = std.bytes.Bytes.new()
+    xdr_write(mut args, fh)
+    args.push_u64_be(cookie)
+    args.push_u64_be(verifier)
+    if dirs != 0 { args.push_u32_be(dirs) }
+    args.push_u32_be(count)
+    args.into_vec()
+}
+
+priv fn check_nfs_directory(fh: [u8], status: u32) needs { Storage, Http, Runtime, NfsMemory } {
+    for (op, name) in [(1u32, ""), (4u32, ""), (3u32, "."), (3u32, "..")] {
+        let args = std.bytes.Bytes.new()
+        xdr_write(mut args, fh)
+        if op == 4 { args.push_u32_be(0x23) }
+        if op == 3 { xdr_write(mut args, name) }
+        let reply = nfs_probe(rpc_request(NFS_PROGRAM, op, 501, args))
+        assert std.bytes.load_u32_be(reply, 24) == status
+        if status == 0 && op == 1 { assert std.bytes.load_u32_be(reply, 28) == 2 }
+        if status == 0 && op == 3 {
+            let r = std.bytes.Reader.new(reply[28..reply.len()])
+            let child = xdr_read(mut r, 64) ?? []
+            assert !child.is_empty() && (name == ".." || std.bytes.eq(child, fh))
+            assert (xdr_word(mut r) ?? 0) == 1 && (xdr_word(mut r) ?? 0) == 2
+        }
+    }
+}
+
+test "NFS directory handles follow ref updates and go stale on removal or a file replacement" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 7200, 1, 0, 1) == 0
+        cache_open(std.path.join(store, "cache.db"))?
+        // Discovery handles have no repository snapshot to probe.
+        for path in ["/", "/o", "/by-ref", "/by-ref/o", "/by-ref/o/r"] {
+            check_nfs_directory(nfs_dir_handle(path, true)?, 0)
+        }
+        let old = "0000000000000000000000000000000000000031"
+        let new = "0000000000000000000000000000000000000032"
+        let tree = "0000000000000000000000000000000000000033"
+        let file = "0000000000000000000000000000000000000034"
+        let long = std.text.from_utf8(Vec.filled<u8>(96, 'd'))?
+        let entries: Vec<Entry> = []
+        for name in ["folder", "gone", "kept", long.clone()] {
+            entries.push(Entry { name: name.clone(), mode: DIR_MODE, size: 0, oid: tree.clone() })
+        }
+        cache_put(root_key("o/r", old), directory(move entries)?.data)?
+        cache_put(page_key("o/r", tree), directory([
+            Entry { name: "child", mode: DIR_MODE, size: 0, oid: tree.clone() },
+        ])?.data)?
+        // No blob length or replacement subtree is available offline.
+        cache_put(root_key("o/r", new), directory([
+            Entry { name: "folder", mode: 0o100400, size: UNKNOWN_SIZE, oid: file.clone() },
+            Entry { name: long.clone(), mode: LINK_MODE, size: UNKNOWN_SIZE, oid: file.clone() },
+            Entry { name: "kept", mode: DIR_MODE, size: 0, oid: new.clone() },
+        ])?.data)?
+        for key in ["ref/o/r/HEAD", "ref/o/r/main"] { save_pointer(key, old, 10)? }
+        let handles: Vec<Vec<u8>> = []
+        for path in ["/o/r/folder", "/o/r/folder/child", "/o/r/gone", "/by-ref/o/r/main/$long"] {
+            let fh = nfs_dir_handle(path, true)?
+            check_nfs_directory(fh, 0)
+            handles.push(move fh)
+        }
+        let kept = nfs_dir_handle("/o/r/kept", true)?
+        check_nfs_directory(kept, 0)
+        for key in ["ref/o/r/HEAD", "ref/o/r/main"] { save_pointer(key, new, 11)? }
+        for fh in handles { check_nfs_directory(fh, 70) }
+        check_nfs_directory(kept, 0)
+        check_nfs_directory(nfs_dir_handle("/by-ref/o/r/$old/gone", true)?, 0)
+        let branch = nfs_dir_handle("/by-ref/o/r/main", true)?
+        check_nfs_directory(branch, 0)
+        save_pointer("ref/o/r/main", "", 0)?
+        check_nfs_directory(branch, 70)
+        // An offline cache miss cannot prove the directory disappeared.
+        cache_remove(root_key("o/r", new))?
+        check_nfs_directory(kept, 5)
+    }
+}
+
+test "NFS directory pagination enforces byte budgets and recovers long names from an immutable page" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let commit = "0000000000000000000000000000000000000004"
+        let prefix = "/by-ref/o/r/$commit"
+        let long = "012345678901234567890123456789λ01234567890123456789"
+        let entries: Vec<Entry> = []
+        for name in ["a", long.clone(), "${long}a", "${long}b", "z"] {
+            entries.push(Entry { name: name.clone(), oid: commit.clone(), mode: 0o100400, size: name.len() })
+        }
+        let page = directory(move entries)?
+        cache_put(root_key("o/r", commit), page.data)?
+        let _ = snapshot_time("o/r", Snapshot { sha: commit.clone(), modified: 0 })?
+        let modified = vfs_stat(prefix)?.modified
+        assert modified > 0
+        let node = Node { mode: 0o100400, size: long.len() + 1, repo: "o/r", path: "${long}b",
+            parent: commit.clone(), ordinal: 2, commit: commit.clone(), oid: commit.clone(), modified }
+        let file = nfs_file_handle(prefix, node.path, node)?
+        assert file.len() == 64 && file[0] == 4
+        cache_put("nfs/${std.enc.hex_str(file[1..17])}", prefix)?
+        assert nfs_resolve(file)?.node == node
+
+        let dir = nfs_dir_handle(prefix, false)?
+        let small = nfs_page_args(dir, 0, 0, 135, 0)
+        let err = nfs_probe(rpc_request(NFS_PROGRAM, 16, 501, small))
+        assert std.bytes.load_u32_be(err, 24) == 10005
+        let first = nfs_probe(rpc_request(NFS_PROGRAM, 16, 501, nfs_page_args(dir, 0, 0, 136, 0)))
+        assert first.len() == 160 && std.bytes.load_u32_be(first, 24) == 0
+        let verifier = std.bytes.load_u64_be(first, 116)
+        assert first[140] == '.' && std.bytes.load_u64_be(first, 144) == 1
+        assert std.bytes.load_u32_be(first, 156) == 0
+        let changed = nfs_page_args(dir, 1, verifier ^ 1, 136, 0)
+        let stale = nfs_probe(rpc_request(NFS_PROGRAM, 16, 501, changed))
+        assert std.bytes.load_u32_be(stale, 24) == 10003
+        let last = nfs_page_args(dir, 6, verifier, 136, 0)
+        let end = nfs_probe(rpc_request(NFS_PROGRAM, 16, 501, last))
+        assert end[140] == 'z' && std.bytes.load_u32_be(end, 156) == 1
+        for bytes in [27u32, 28u32] {
+            let plus = nfs_page_args(dir, 0, 0, 288, bytes)
+            let reply = nfs_probe(rpc_request(NFS_PROGRAM, 17, 501, plus))
+            let status = std.bytes.load_u32_be(reply, 24)
+            assert status == (if bytes == 27 { 10005 } else { 0 })
+        }
+    }
+}
+
+test "NFS owner listings forget a deleted repository and invalidate old cookies" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-owner")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 7200, 1, 0, 1) == 0
+        cache_open(std.path.join(store, "cache.db"))?
+        let sha = "0000000000000000000000000000000000000001"
+        let key = "ref/team/project/HEAD"
+        remember("team/project")?
+        remember("team/survivor")?
+        for path in ["/team", "/by-ref/team"] {
+            let dir = nfs_dir_handle(path, false)?
+            for op in [16u32, 17] {
+                save_pointer(key, sha, 10)?
+                let budget: u32 = if op == 17 { 480 } else { 0 }
+                // Cookie 2 skips "." and ".." in both directory operations.
+                let args = nfs_page_args(dir, 2, 0, 480, budget)
+                let req = rpc_request(NFS_PROGRAM, op, 501, args)
+                let before = nfs_probe(req)
+                assert std.bytes.load_u32_be(before, 24) == 0 && std.bytes.eq(before[140..147], "project")
+                let stamp = std.bytes.load_u64_be(before, 116)
+                save_pointer(key, "", 11)?
+                let old = nfs_page_args(dir, 2, stamp, 480, budget)
+                let stale = nfs_probe(rpc_request(NFS_PROGRAM, op, 501, old))
+                assert std.bytes.load_u32_be(stale, 24) == 10003
+                let hidden = nfs_probe(req)
+                assert std.bytes.load_u32_be(hidden, 24) == 0 && std.bytes.eq(hidden[140..148], "survivor")
+                assert std.bytes.load_u32_be(hidden, hidden.len() - 4) == 1
+                assert std.bytes.load_u64_be(hidden, 116) != stamp
+                save_pointer(key, sha, 12)?
+                assert std.bytes.eq(nfs_probe(req), before)
+            }
+        }
+    }
+}
+
+test "NFS ref continuations survive discarded chunks and reject a renamed ref at the same timestamp" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-refs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = std.path.join(tmp.path(), "offline")
+        assert Runtime.init(store, 0, 1, 0, 0) == 0
+        cache_open(std.path.join(store, "cache.db"))?
+        let path = "/by-ref/o/r"
+        let dir = nfs_dir_handle(path, false)?
+        let refs = Map.new<str, str>()
+        let oid = "0000000000000000000000000000000000000001"
+        for i in 0..256u64 { refs.insert("refs/heads/topic/$i", oid.clone()) }
+        refs.insert("refs/tags/topic/0", oid.clone())
+        let long = std.text.from_utf8(Vec.filled<u8>(255, 'z'))?
+        refs.insert("refs/tags/$long", oid.clone())
+        let generation = catalog_write("o/r", 42, refs)?
+        let expected = vfs_list(path)?
+        assert expected.len() == 257
+        // A single complete response should not occupy any continuation slots.
+        let .Some(key) = nfs_ref_key(path, generation) else { assert false; return }
+        let all = rpc_request(NFS_PROGRAM, 16, 501, nfs_page_args(dir, 0, 0, 16_384, 0))
+        let buf: [u8; 16_640] = [0; 16_640]
+        let n = rpc(all, mut buf, 501, 20, 10)
+        assert n > 124 && std.bytes.load_u32_be(buf, n - 4) == 1
+        assert nfs_load_names(key.clone(), 0, 1) is .None
+        let verifier: u64 = 0
+        for op in [16u32, 17] {
+            let cookie: u64 = 0
+            loop {
+                let args = nfs_page_args(dir, cookie, verifier, 480, if op == 17 { 480 } else { 0 })
+                let reply = nfs_probe(rpc_request(NFS_PROGRAM, op, 501, args))
+                assert std.bytes.load_u32_be(reply, 24) == 0
+                let r = std.bytes.Reader.new(reply[116..reply.len()])
+                let stamp = xdr_long(mut r)?
+                if verifier == 0 { verifier = stamp } else { assert stamp == verifier }
+                while xdr_word(mut r)? == 1 {
+                    let _ = xdr_long(mut r)?
+                    let name = xdr_read(mut r, 255)?
+                    if cookie >= 2 { assert std.bytes.eq(name, expected[cookie - 2].name) }
+                    assert xdr_long(mut r)? == cookie + 1
+                    cookie += 1
+                    if op == 17 && cookie > 2 {
+                        // Only LOOKUP verifies that a tag resolves to a commit.
+                        assert xdr_word(mut r)? == 0 && xdr_word(mut r)? == 0
+                    } else if op == 17 {
+                        assert xdr_word(mut r)? == 1 && r.skip(84).is_some()
+                        if xdr_word(mut r)? == 1 { let _ = xdr_read(mut r, 64)? }
+                    }
+                }
+                if xdr_word(mut r)? == 1 { break }
+            }
+            assert cookie == expected.len() + 2
+        }
+        let .Some(hit) = nfs_load_names(key.clone(), 13, 5) else { assert false; return }
+        assert hit.stamp == verifier && hit.values.len() == 5 && hit.values[0] == expected[13].name
+        // Make the header unusable to force reconstruction from disk.
+        NfsMemory.put(key, "discarded")
+        let args = nfs_page_args(dir, 15, verifier, 480, 0)
+        let request = rpc_request(NFS_PROGRAM, 16, 501, args)
+        assert std.bytes.load_u32_be(nfs_probe(request), 24) == 0
+        save_pointer("ref/o/r/HEAD", "", 0)?
+        assert std.bytes.load_u32_be(nfs_probe(request), 24) == 2
+        cache_remove("ref/o/r/HEAD")?
+        let _ = refs.remove("refs/heads/topic/1")
+        refs.insert("refs/heads/topic/a", oid.clone())
+        catalog_save("o/r", 42, refs)?
+        assert std.bytes.load_u32_be(nfs_probe(request), 24) == 10003
+    }
+}
+
+test "NFS READDIRPLUS advances over Git files without probing or publishing unknown lengths" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-unsized")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        // Disable all network paths in this test's private database.
+        for endpoint in ["raw", "git", "rest"] { cache_defer(endpoint, Runtime.wall_seconds() + 3600)? }
+
+        let commit = "0000000000000000000000000000000000000008"
+        let prefix = "/by-ref/o/r/$commit"
+        let names = ["a", "long-filename-that-needs-a-directory-record-to-recover"]
+        let oid = blob_oid("hello")
+        let raw = std.bytes.Bytes.new()
+        for name in names {
+            raw.push_str("100644 $name\0")
+            raw.push_bytes(std.enc.hex_decode_vec(oid)?)
+        }
+        let page = directory(git_entries(raw)?)?
+        assert page.item(0)?.size == UNKNOWN_SIZE && page.item(1)?.size == UNKNOWN_SIZE
+        cache_put(root_key("o/r", commit), page.data)?
+        let _ = snapshot_time("o/r", Snapshot { sha: commit.clone(), modified: 0 })?
+        let modified = vfs_stat(prefix)?.modified
+        let before = cache_stats()?.entries
+        let dir = nfs_dir_handle(prefix, false)?
+        let cookie: u64 = 2 // skip "." and ".."
+        let verifier: u64 = 0
+        let ids: Vec<u64> = []
+        for name in names {
+            // Exactly one row fits. The 116 extra bytes cover the fixed
+            // reply (100), two absent optional fields (8) and list end (8).
+            let base = (24 + name.len() + xdr_pad(name.len())).to_u32()
+            let args = nfs_page_args(dir, cookie, verifier, 116 + base, base)
+            let reply = nfs_probe(rpc_request(NFS_PROGRAM, 17, 501, args))
+            assert std.bytes.load_u32_be(reply, 24) == 0
+            let r = std.bytes.Reader.new(reply[116..reply.len()])
+            let stamp = xdr_long(mut r)?
+            if cookie == 2 { verifier = stamp } else { assert verifier == stamp }
+            assert xdr_word(mut r)? == 1
+            ids.push(xdr_long(mut r)?)
+            assert std.bytes.eq(xdr_read(mut r, 255)?, name)
+            let next = xdr_long(mut r)?
+            assert next == cookie + 1
+            cookie = next
+            assert xdr_word(mut r)? == 0 // post_op_attr
+            assert xdr_word(mut r)? == 0 // post_op_fh3
+            assert xdr_word(mut r)? == 0 // end of this page
+            assert xdr_word(mut r)? == (if cookie == 4 { 1 } else { 0 })
+            assert r.remaining() == 0
+        }
+        assert cache_stats()?.entries == before
+
+        // A later cold handle can use a separately cached length. Both
+        // inline and hashed handles must match the IDs from the listing.
+        let size = std.bytes.Bytes.new()
+        size.push_u64_le(5)
+        cache_put("length/$oid", size)?
+        for i in 0..names.len() {
+            let file = Node { mode: 0o100400, size: 5, repo: "o/r", path: names[i].clone(),
+                parent: commit.clone(), ordinal: i, commit: commit.clone(), oid: oid.clone(), modified }
+            let fh = nfs_file_handle(prefix, file.path, file)?
+            assert fh[0] == (if i == 0 { 5 } else { 4 })
+            assert nfs_fileid(fh) == ids[i]
+            if i != 0 { cache_put("nfs/${std.enc.hex_str(fh[1..17])}", prefix)? }
+            assert nfs_resolve(fh)?.node == file
+        }
+    }
+}
+
+test "NFS preserves non-UTF-8 names in exact-size READDIR replies and file handles" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-bytes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let commit = "0000000000000000000000000000000000000009"
+        let prefix = "/by-ref/o/r/$commit"
+        let dir = nfs_dir_handle(prefix, false)?
+        let names: Vec<Vec<u8>> = [[255], Vec.filled<u8>(255, 255)]
+        let entries: Vec<Entry> = []
+        for raw in names {
+            entries.push(Entry { name: file_name_from_bytes(raw), mode: 0o100400, size: 5, oid: blob_oid("hello") })
+        }
+        cache_put(root_key("o/r", commit), directory(move entries)?.data)?
+        let _ = snapshot_time("o/r", Snapshot { sha: commit.clone(), modified: 1 })?
+        for i in 0..names.len() {
+            let raw = names[i]
+            let count = (132 + raw.len() + xdr_pad(raw.len())).to_u32()
+            let args = nfs_page_args(dir, 2 + i, 0, count, 0)
+            let listing = nfs_probe(rpc_request(NFS_PROGRAM, 16, 501, args))
+            assert std.bytes.load_u32_be(listing, 24) == 0 && listing.len() == count.to_u64() + 24
+            let row = std.bytes.Reader.new(listing[128..listing.len()])
+            let id = xdr_long(mut row)?
+            assert std.bytes.eq(xdr_read(mut row, 255)?, raw)
+            let lookup = std.bytes.Bytes.new()
+            xdr_write(mut lookup, dir)
+            xdr_write(mut lookup, raw)
+            let reply = nfs_probe(rpc_request(NFS_PROGRAM, 3, 501, lookup))
+            assert std.bytes.load_u32_be(reply, 24) == 0
+            let result = std.bytes.Reader.new(reply[28..reply.len()])
+            let fh = xdr_read(mut result, 64)?
+            assert nfs_fileid(fh) == id
+            assert nfs_cold_file(fh)?.path == file_name_from_bytes(raw)
+        }
+        let invalid = std.bytes.Bytes.new()
+        xdr_write(mut invalid, dir)
+        xdr_write(mut invalid, "\0ff")
+        let denied = nfs_probe(rpc_request(NFS_PROGRAM, 3, 501, invalid))
+        assert std.bytes.load_u32_be(denied, 24) == 2
+    }
+}
+
+test "NFS lookup, ranged reads and symlinks use the same cached snapshot" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let commit = "0000000000000000000000000000000000000005"
+        let oid = "0000000000000000000000000000000000000006"
+        let link = "0000000000000000000000000000000000000007"
+        let page = directory([
+            Entry { name: "f", oid: oid.clone(), mode: 0o100400, size: 4 },
+            Entry { name: "link", oid: link.clone(), mode: LINK_MODE, size: 1 },
+        ])?
+        cache_put(root_key("o/r", commit), page.data)?
+        let _ = snapshot_time("o/r", Snapshot { sha: commit.clone(), modified: 0 })?
+        cache_put("blob/$oid/0", [0, 1, 0, 255])?
+        cache_put("blob/$link/0", "f")?
+        let prefix = "/by-ref/o/r/$commit"
+        let dir = nfs_dir_handle(prefix, false)?
+        let modified = vfs_stat(prefix)?.modified
+        let file = Node { mode: 0o100400, size: 4, repo: "o/r", path: "f",
+            parent: commit.clone(), ordinal: 0, commit: commit.clone(), oid: oid.clone(), modified }
+        let cold = nfs_file_handle(prefix, "f", file)?
+        assert nfs_resolve(cold)?.node == file
+        for name in ["f", "link"] {
+            let args = std.bytes.Bytes.new()
+            xdr_write(mut args, dir)
+            xdr_write(mut args, name)
+            let meta = nfs_probe(rpc_request(NFS_PROGRAM, 3, 501, args))
+            assert std.bytes.load_u32_be(meta, 24) == 0
+            let result = std.bytes.Reader.new(meta[28..meta.len()])
+            let handle = xdr_read(mut result, 64)?
+            let read = std.bytes.Bytes.new()
+            xdr_write(mut read, handle)
+            if name == "link" {
+                let data = nfs_probe(rpc_request(NFS_PROGRAM, 5, 501, read))
+                assert data.len() == 124 && data[120] == 'f'
+            } else {
+                assert std.bytes.eq(cold, handle)
+                read.push_u64_be(1)
+                read.push_u32_be(100)
+                let data = nfs_probe(rpc_request(NFS_PROGRAM, 6, 501, read))
+                assert data.len() == 132 && std.bytes.load_u32_be(data, 24) == 0
+                assert std.bytes.load_u32_be(data, 116) == 3 && std.bytes.load_u32_be(data, 120) == 1
+                assert std.bytes.eq(data[128..132], [1, 0, 255, 0])
+            }
+        }
+    }
+}
+
+test "cold NFS handles preserve observed commit times and reject malformed link targets" {
+    provide { Storage, Http, Runtime, NfsMemory, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-nfs-clock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        let repo = "org/clock"
+        let sha = "0000000000000000000000000000000000000011"
+        let oid = blob_oid("a\0b")
+        let page = directory([Entry { name: "link", oid: oid.clone(), mode: LINK_MODE, size: 3 }])?
+        cache_put(root_key(repo, sha), page.data)?
+        cache_put("blob/$oid/0", "a\0b")?
+        // A branch was observed at 42. A later catalog and a raw pin must
+        // reuse that stamp, even after the connection has been reopened.
+        assert snapshot_time(repo, Snapshot { sha: sha.clone(), modified: 42 })? == 42
+        cache_open(path)?
+        assert snapshot_time(repo, Snapshot { sha: sha.clone(), modified: 99 })? == 42
+        let prefix = "/by-ref/$repo/$sha"
+        let link = vfs_stat("$prefix/link")?
+        assert link.modified == 42
+        let file = nfs_file_handle(prefix, "link", link)?
+        let args = std.bytes.Bytes.new()
+        xdr_write(mut args, file)
+        // Resolve an inline handle without first calling nfs_remember.
+        let attr = nfs_probe(rpc_request(NFS_PROGRAM, 1, 501, args))
+        assert attr.len() == 112 && std.bytes.load_u32_be(attr, 96) == 42
+        let readlink = nfs_probe(rpc_request(NFS_PROGRAM, 5, 501, args))
+        assert std.bytes.load_u32_be(readlink, 24) == 5
+    }
+}

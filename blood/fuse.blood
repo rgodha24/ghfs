@@ -1,0 +1,285 @@
+/// Files are immutable inodes. Directories retain their mount path and follow
+/// moving refs. A directory stream holds one packed page until releasedir.
+namespace bloodfs
+
+priv shareable extern service Fuse {
+    @target(os: "linux")
+    fn save(ctx: u64, root: [u8], page: [u8], revision: u64) -> i32 = "ghfs_fuse_save"
+    @target(os: "linux")
+    fn add(ctx: u64, name: [u8], attrs: [u64], handle: [u8], next: u64) -> i32 = "ghfs_fuse_add"
+}
+
+priv fn fuse_join(parent: str, name: str) -> str {
+    if parent == "/" { "/$name" } else { "$parent/$name" }
+}
+
+// Directories follow their mount path. Immutable files share the kernel page
+// cache and mmap across HEAD, branch and pinned aliases of one snapshot.
+// Neither an unknown length during readdir nor eviction of the observed
+// timestamp can change a file ID. Reserve 1 for the root and disjoint ranges.
+priv fn fuse_attrs(path: str, node: Node) -> [u64; 4] {
+    let dir = node.mode == DIR_MODE
+    let key = if dir { std.hash.xxh64(path, 0) } else {
+        let repo = std.hash.xxh64(node.repo, node.mode.to_u64())
+        let snapshot = std.hash.xxh64(node.commit, repo)
+        std.hash.xxh64(node.oid, std.hash.xxh64(node.path, snapshot))
+    }
+    let hash = key & 0x3fffffffffffffff
+    let id = if dir {
+        if path == "/" { 1 } else { std.num.max(2, hash) }
+    } else { hash | 0x4000000000000000 }
+    let size = if node.size == UNKNOWN_SIZE { 0 } else { node.size }
+    [id, node.mode.to_u64(), size, node.modified]
+}
+
+// Keep a single copy per live inode. The fixed part contains scalar fields,
+// three raw Git IDs and the repository length. The observed timestamp
+// belongs to the inode's attributes and is never needed by a read.
+priv const FUSE_HEADER: u64 = 81
+
+priv fn fuse_oid(mut out: std.bytes.Bytes, oid: str) fails { Fault } {
+    if oid.len() != 40 { fail bad_page() }
+    let _ = out.push_hex_decoded(oid) catch { std.Malformed { .. } => fail bad_page() }
+}
+
+// Within one directory reply the commit and parent are fixed. Reuse that
+// prefix and take the blob ID directly from a directory row when available.
+priv fn fuse_file(mut out: std.bytes.Bytes, node: Node, raw_oid: [u8]) fails { Fault } {
+    if node.repo.len() > 255 { fail invalid("repository name too long") }
+    if out.len() == 0 {
+        fuse_oid(mut out, node.commit)?
+        fuse_oid(mut out, node.parent)?
+    } else { out.resize(40, 0) }
+    out.push_u32_le(node.mode)
+    out.push_u64_le(node.size)
+    out.push_u64_le(node.ordinal)
+    if raw_oid.len == 0 { fuse_oid(mut out, node.oid)? }
+    else if raw_oid.len == 20 { out.push_bytes(raw_oid) }
+    else { fail bad_page() }
+    out.push_byte(node.repo.len().to_u8())
+    out.push_str(node.repo)
+    out.push_str(node.path)
+}
+
+priv fn fuse_handle(path: str, node: Node) -> Vec<u8> fails { Fault } {
+    if node.mode == DIR_MODE { return std.bytes.of_str(path) }
+    let out = std.bytes.Bytes.with_capacity(FUSE_HEADER + node.repo.len() + node.path.len())
+    fuse_file(mut out, node, "")?
+    out.into_vec()
+}
+
+priv fn fuse_decode(data: [u8]) -> Node fails { Fault } {
+    if data.len < FUSE_HEADER { fail bad_page() }
+    let split = FUSE_HEADER + data[80].to_u64()
+    if split >= data.len || split == FUSE_HEADER { fail bad_page() }
+    let repo = std.text.from_utf8_slice(data[FUSE_HEADER..split]) catch { std.Malformed { .. } => fail bad_page() }
+    let path = std.text.from_utf8_slice(data[split..data.len]) catch { std.Malformed { .. } => fail bad_page() }
+    Node { mode: std.bytes.load_u32_le(data, 40), size: std.bytes.load_u64_le(data, 44),
+        ordinal: std.bytes.load_u64_le(data, 52),
+        commit: std.enc.hex_str(data[0..20]), parent: std.enc.hex_str(data[20..40]),
+        oid: std.enc.hex_str(data[60..80]), repo, path }
+}
+
+/// An empty name refreshes the directory's own attributes.
+@export("ghfs_fuse_lookup")
+pub fn fuse_lookup(parent: [u8], raw: [u8], mut attrs: [u64], mut handle: [u8]) -> i32
+    needs { Storage, Http, Runtime } {
+    if attrs.len() != 4 { return -std.os.EIO }
+    let path = std.text.from_utf8_slice(parent) catch { std.Malformed { .. } => return -std.os.ENOENT }
+    if raw.len != 0 {
+        if raw.len > 255 || std.bytes.count_byte(raw, 0) != 0 { return -std.os.ENOENT }
+        let name = file_name_from_bytes(raw)
+        if !valid_file_name(name) { return -std.os.ENOENT }
+        // Watch the lookup order at the virtual root before predicting
+        // any ignore names one level down, where they are real repositories.
+        if path == "/" && ignore_file(name) {
+            let step: i32 = if name == ".rgignore" { 1 } else if name == ".ignore" { 2 } else { 3 }
+            let _ = Runtime.probe_step(step, "")
+        }
+        path = fuse_join(path, name)
+    }
+    let node = vfs_stat(path) catch { e => return -e.code }
+    let values = fuse_attrs(path, node)
+    for i in 0..4 { attrs[i] = values[i] }
+    if handle.len() == 0 { return 0 }
+    let data = fuse_handle(path, node) catch { e => return -e.code }
+    if data.len() > handle.len() { return -std.os.ENAMETOOLONG }
+    std.slice.copy_bytes(mut handle, data).to_i32()
+}
+
+@export("ghfs_fuse_read")
+pub fn fuse_read(handle: [u8], offset: u64, mut out: [u8]) -> i32 needs { Storage, Http, Runtime } {
+    let node = fuse_decode(handle) catch { e => return -e.code }
+    if node.mode == LINK_MODE {
+        let target = vfs_readlink(node, out.len) catch { e => return -e.code }
+        return std.slice.copy_bytes(mut out, target).to_i32()
+    }
+    let used = vfs_read_into(node, offset, mut out) catch { e => return -e.code }
+    used.to_i32()
+}
+
+/// Save the packed page once, even when Linux asks for only 4 KiB per call.
+/// Synthetic discovery directories only need a sequence of NUL-delimited names.
+@export("ghfs_fuse_snapshot")
+pub fn fuse_snapshot(path: [u8], ctx: u64) -> i32 needs { Storage, Http, Runtime, Fuse } {
+    if std.os.linux() {
+        let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return -std.os.ENOENT }
+        let page = vfs_page(name) catch { e => return -e.code }
+        if page is .Some((root, directory)) {
+            let meta = std.json.encode(root)
+            return Fuse.save(ctx, meta, directory.data, std.hash.xxh64(meta, 0))
+        }
+        let entries = vfs_list(name) catch { e => return -e.code }
+        let names = std.bytes.Bytes.new()
+        for child in entries {
+            names.push_str(child.name)
+            names.push_byte(0)
+        }
+        return Fuse.save(ctx, "", names, 0)
+    }
+    0
+}
+
+// Build the invariant part once per reply. Only file handles need a path
+// relative to the repository. Directories use their absolute mount path.
+priv fn fuse_children(root: Node) -> Node {
+    Node { mode: 0, size: 0, modified: root.modified, repo: root.repo.clone(),
+        commit: root.commit.clone(), parent: root.oid.clone() }
+}
+
+priv fn fuse_child(mut child: Node, prefix: str, move entry: Entry, ordinal: u64) -> str {
+    child.mode = entry.mode
+    child.size = entry.size
+    child.ordinal = ordinal
+    child.oid = move entry.oid
+    child.path = if child.mode == DIR_MODE { "" }
+        else if prefix.is_empty() { entry.name.clone() } else { "$prefix/${entry.name}" }
+    move entry.name
+}
+
+priv fn fuse_emit(ctx: u64, path: str, name: str, node: Node, handle: [u8], next: u64) -> i32 needs { Fuse } {
+    if std.os.linux() {
+        let attrs = fuse_attrs(path, node)
+        if name.starts_with("\0") { return Fuse.add(ctx, binary_name(name), attrs, handle, next) }
+        return Fuse.add(ctx, name, attrs, handle, next)
+    }
+    0
+}
+
+@export("ghfs_fuse_page")
+pub fn fuse_page(ctx: u64, path: [u8], meta: [u8], data: [u8], start: u64, plus: i32) -> i32 needs { Fuse } {
+    let dir = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return -std.os.EIO }
+    let folder = Node { mode: DIR_MODE, size: 0 }
+    if start == 0 {
+        let rc = fuse_emit(ctx, dir, ".", folder, "", 1)
+        if rc != 0 { return rc }
+    }
+    if start < 2 {
+        let rc = fuse_emit(ctx, std.path.parent(dir) ?? "/", "..", folder, "", 2)
+        if rc != 0 { return rc }
+    }
+    let i = std.num.max(2, start) - 2
+    if meta.len() == 0 {
+        // A virtual directory cookie is a byte offset into the name list.
+        if i > data.len || (i != 0 && data[i-1] != 0) { return -std.os.EINVAL }
+        while i < data.len {
+            let at = i
+            while i < data.len && data[i] != 0 { i += 1 }
+            if i == data.len { return -std.os.EIO }
+            let name = std.text.from_utf8_slice(data[at..i]) catch { std.Malformed { .. } => return -std.os.EIO }
+            i += 1
+            // A discovery listing only knows names. Let LOOKUP supply the
+            // actual snapshot attributes instead of caching an epoch mtime.
+            let rc = fuse_emit(ctx, fuse_join(dir, name), name, folder, "", i + 2)
+            if rc != 0 { return rc }
+        }
+    } else {
+        let root = std.json.decode_bytes<Node>(meta) catch { std.json.Bad { .. } => return -std.os.EIO }
+        let n = directory_count(data) catch { e => return -e.code }
+        let child = fuse_children(root)
+        let handle = std.bytes.Bytes.new()
+        while i < n {
+            let row = row_bytes(data, n, i) catch { e => return -e.code }
+            let entry = entry_from_row(row) catch { e => return -e.code }
+            let name = fuse_child(mut child, root.path, move entry, i)
+            let mount_path = if child.mode == DIR_MODE { fuse_join(dir, name) } else { "" }
+            i += 1
+            // Missing lengths require a regular LOOKUP before publishing
+            // attributes. A zero-length handle tells Linux to do that.
+            let rc = if plus == 0 || child.size == UNKNOWN_SIZE {
+                fuse_emit(ctx, mount_path, name, child, "", i + 2)
+            } else if child.mode == DIR_MODE {
+                fuse_emit(ctx, mount_path, name, child, mount_path, i + 2)
+            } else {
+                fuse_file(mut handle, child, row[12..32]) catch { e => return -e.code }
+                fuse_emit(ctx, "", name, child, handle.view_of(), i + 2)
+            }
+            if rc != 0 { return rc }
+        }
+    }
+    0
+}
+
+@export("ghfs_fuse_capacity")
+pub fn fuse_capacity(mut stats: [u64]) -> i32 needs { Storage } {
+    if stats.len() != 2 { return -std.os.EIO }
+    let size = cache_stats() catch { e => return -e.code }
+    stats[0] = size.limit
+    stats[1] = size.used
+    0
+}
+
+test "FUSE lookup and directory entries encode the same pinned file" {
+    let root = Node { mode: DIR_MODE, size: 0, modified: 77, path: "directory", repo: "org/repo",
+        commit: "0000000000000000000000000000000000000001",
+        oid: "0000000000000000000000000000000000000002" }
+    let child = Entry { name: "a λ\nb", mode: 0o100400, size: 9_000_000_000,
+        oid: "0000000000000000000000000000000000000003" }
+    let path = "/org/repo/directory/${child.name}"
+    let file = fuse_children(root)
+    assert fuse_child(mut file, root.path, child, 43) == "a λ\nb"
+    let handle = fuse_handle(path, file)?
+    assert handle.len() == FUSE_HEADER + file.path.len() + file.repo.len()
+    assert file.parent == root.oid && file.ordinal == 43 && file.path == "directory/a λ\nb"
+    let before = fuse_attrs(path, file)
+    assert before[3] == 77 && before[0] == fuse_attrs(path, fuse_decode(handle)?)[0]
+    assert before[0] != fuse_attrs(path, root)[0]
+    let alias = "/by-ref/org/repo/main/${file.path}"
+    assert before[0] == fuse_attrs(alias, file)[0] && handle == fuse_handle(alias, file)?
+    assert fuse_attrs(path, root)[0] != fuse_attrs(alias, root)[0]
+    file.modified = 0
+    assert fuse_decode(handle)? == file
+    file.size = UNKNOWN_SIZE
+    assert before[0] == fuse_attrs(path, file)[0]
+    file.commit = "0000000000000000000000000000000000000004"
+    assert before[0] != fuse_attrs(path, file)[0]
+    assert fuse_attrs("/", root)[0] == 1
+    assert (try fuse_decode(handle[0..FUSE_HEADER-1])).is_err()
+    handle[FUSE_HEADER-1] = 255
+    assert (try fuse_decode(handle)).is_err()
+}
+
+test "FUSE reuses a directory reply buffer across different file types and lengths" {
+    let root = Node { mode: DIR_MODE, size: 0, repo: "org/repo",
+        commit: "0000000000000000000000000000000000000001",
+        oid: "0000000000000000000000000000000000000002" }
+    let page = directory([
+        Entry { name: "a-long-file", mode: 0o100400, size: 21, oid: "0000000000000000000000000000000000000003" },
+        Entry { name: "d", mode: DIR_MODE, size: 0, oid: "0000000000000000000000000000000000000004" },
+        Entry { name: "z", mode: LINK_MODE, size: 1, oid: "0000000000000000000000000000000000000005" },
+    ])?
+    let file = fuse_children(root)
+    let buffer = std.bytes.Bytes.new()
+    for i in 0..3 {
+        let row = row_bytes(page.data, 3, i)?
+        let name = fuse_child(mut file, root.path, entry_from_row(row)?, i)
+        let path = "/org/repo/$name"
+        if file.mode == DIR_MODE {
+            assert file.path.is_empty() && std.bytes.eq(fuse_handle(path, file)?, path)
+        } else {
+            fuse_file(mut buffer, file, row[12..32])?
+            assert std.bytes.eq(buffer.view_of(), fuse_handle(path, file)?)
+            assert fuse_decode(buffer.view_of())? == file
+        }
+    }
+}

@@ -1,0 +1,212 @@
+namespace bloodfs
+
+// Only recognize layouts that GHFS has shipped. Never remove the parent,
+// an entire version directory, or a path supplied as a CLI operand.
+@derive(std.Json)
+priv struct PruneTarget {
+    path: str
+    bytes: u64
+}
+
+@derive(std.Json)
+priv struct PruneReport {
+    directory: str
+    dry_run: bool
+    targets: Vec<PruneTarget>
+}
+
+priv fn prune_stat(dir: std.os.DirFd, name: str) -> Option<std.sys.Stat>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let st = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        e => if e.code == std.os.ENOENT { return .None } else { fail e },
+    }
+    if std.os.current_euid() != .Some(std.sys.stat_uid(st)) { return .None }
+    .Some(std.sys.stat_meta(st))
+}
+
+// A read-only header check keeps --dry-run side-effect free and avoids
+// opening a stranger's SQLite database or creating v4 for an empty file.
+priv fn cache_header(dir: std.os.DirFd, name: str, v4: bool) -> bool
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let header: [u8; 72] = [0; 72]
+    if fd.pread(mut header, 0)? != 72 || !std.bytes.eq(header[0..16], "SQLite format 3\0") { return false }
+    // SQLite's big-endian application_id at offset 68 is 0x47484653.
+    !v4 || std.bytes.eq(header[68..72], "GHFS")
+}
+
+// The old version directories carried no marker. Require the pair that
+// every daemon created and recognize its two levels of Git storage.
+priv fn old_layout(kind: str, depth: u64, name: [u8], file: std.sys.FileKind) -> bool {
+    if kind.is_empty() || depth >= 2 { return true }
+    let text = std.bytes.to_str(name) ?? return false
+    if kind == "repos" {
+        if !(file is .Dir) { return false }
+        if depth == 0 { return owner_ok(text) }
+        if text.starts_with(".ghfs-init-") { return true }
+        let repo = text.strip_suffix(".git") ?? text.strip_suffix(".init.tmp") ?? return false
+        return repo_ok(repo)
+    }
+    if depth == 0 { return file is .Dir && text.len() == 2 && std.enc.is_lower_hex(text) }
+    // Interrupted writes use .<object id>.<temporary suffix>.
+    file is .File && (object_id(text) || (text.len() > 42 && text.starts_with(".") &&
+        text.byte(41) == '.' && object_id(text[1..41])))
+}
+
+// Scan one directory at a time, including non-UTF-8 Git names. Refuse to
+// descend into another filesystem even when it is mounted inside a cache.
+priv fn tree_bytes(dir: std.os.DirFd, dev: u64, depth: u64, kind: str) -> Option<u64>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    if depth > 128 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    let cursor = std.os.DirCursor.new()
+    let buffer = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    while cursor.next(dir, mut buffer, 8192)? is .Some(entry) {
+        let name = buffer.view_range(entry.name_off, entry.name_off + entry.name_len)
+        let st = std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        if st.dev != dev { fail std.os.Errno { code: std.os.EBUSY } }
+        if !old_layout(kind, depth, name, st.kind) { return .None }
+        if st.kind is .Dir {
+            let child = dir.open_dir_at_nofollow_bytes(name)?
+            defer std.os.DirFd.close_quiet(move child)
+            bytes += tree_bytes(child, dev, depth + 1, kind)? ?? return .None
+        } else { bytes += st.len }
+    }
+    .Some(bytes)
+}
+
+priv fn plan_tree(dir: std.os.DirFd, name: str, prefix: str, dev: u64, mut targets: Vec<PruneTarget>)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let .Some(st) = prune_stat(dir, name)? else { return }
+    if !(st.kind is .Dir) { return }
+    if st.dev != dev { fail std.os.Errno { code: std.os.EBUSY } }
+    let child = dir.open_dir_at_nofollow(name)?
+    defer std.os.DirFd.close_quiet(move child)
+    let kind = if prefix.is_empty() { "" } else { name.clone() }
+    let .Some(bytes) = tree_bytes(child, dev, 0, kind)? else { return }
+    targets.push(PruneTarget { path: "$prefix$name", bytes })
+}
+
+priv fn prune_plan(base: std.os.DirFd) -> Vec<PruneTarget>
+    needs { std.os.Libc } fails { std.os.Errno } {
+    let targets: Vec<PruneTarget> = []
+    let dev = std.sys.stat_dev(base.fstatat(".", 0)?)
+    for version in ["v4", "v3", "v2"] {
+        let .Some(st) = prune_stat(base, version)? else { continue }
+        if !(st.kind is .Dir) { continue }
+        if st.dev != dev { fail std.os.Errno { code: std.os.EBUSY } }
+        let dir = base.open_dir_at_nofollow(version)?
+        defer std.os.DirFd.close_quiet(move dir)
+        if version == "v4" {
+            if prune_stat(dir, "cache.db")? is .Some(file) {
+                if !(file.kind is .File) || file.nlink != 1 || !cache_header(dir, "cache.db", true)? { continue }
+                targets.push(PruneTarget { path: "v4/cache.db", bytes: file.len })
+            }
+        } else {
+            let pair: Vec<PruneTarget> = []
+            for name in ["repos", "blobs"] { plan_tree(dir, name, "$version/", dev, mut pair)? }
+            if pair.len() == 2 {
+                for item in move pair { targets.push(move item) }
+            }
+        }
+    }
+    // Releases before v2 created these siblings directly in the base.
+    // A directory called "blobs" or "locks" alone is not a GHFS cache.
+    let .Some(db) = prune_stat(base, "ghfs.db")? else { return targets }
+    let .Some(mirrors) = prune_stat(base, "mirrors")? else { return targets }
+    let .Some(locks) = prune_stat(base, "locks")? else { return targets }
+    if db.kind is .File && mirrors.kind is .Dir && locks.kind is .Dir &&
+        cache_header(base, "ghfs.db", false)? {
+        for name in ["worktrees", "blobs", "mirrors", "locks"] {
+            plan_tree(base, name, "", dev, mut targets)?
+        }
+        for name in ["ghfs.db-wal", "ghfs.db-shm", "ghfs.db-journal", "ghfs.db"] {
+            if prune_stat(base, name)? is .Some(file) && file.kind is .File {
+                targets.push(PruneTarget { path: name.clone(), bytes: file.len })
+            }
+        }
+    }
+    targets
+}
+
+// Keep both layout markers until all contents are gone, so an interrupted
+// cleanup can be retried. All opens are relative and refuse symlinks.
+priv fn drop_old_caches(base: std.os.DirFd, targets: Vec<PruneTarget>)
+    needs { std.os.Libc } fails { std.os.Errno } {
+    for contents in [true, false] {
+        for item in targets {
+            if item.path == "v4/cache.db" { continue }
+            if item.path.starts_with("ghfs.db") {
+                if !contents { base.unlink_at(item.path, 0)? }
+                continue
+            }
+            let parts = item.path.split("/")
+            let parent = base.open_dir_at_nofollow(if parts.len() == 2 { parts[0] } else { "." })?
+            defer std.os.DirFd.close_quiet(move parent)
+            let name = parts[parts.len() - 1]
+            if contents {
+                let dir = parent.open_dir_at_nofollow(name)?
+                defer std.os.DirFd.close_quiet(move dir)
+                dir.clear_tree()?
+            } else { parent.unlink_at(name, std.os.AT_REMOVEDIR)? }
+        }
+    }
+    for version in ["v2", "v3"] {
+        let used = for target in targets {
+            if target.path.starts_with("$version/") { break true }
+        } else { false }
+        if !used { continue }
+        // Leave any unrecognized sibling in place.
+        base.unlink_at(version, std.os.AT_REMOVEDIR) catch {
+            e => if e.code != std.os.ENOTEMPTY && e.code != std.os.ENOENT { fail e },
+        }
+    }
+}
+
+priv fn prune_existing(parent: str, dry_run: bool) -> Vec<PruneTarget>
+    needs { std.os.Libc, std.sys.Env, Storage, Runtime }
+    fails { Fault, std.os.Errno } {
+    let base = std.os.DirFd.open_dir_nofollow(parent)?
+    defer std.os.DirFd.close_quiet(move base)
+    let targets = prune_plan(base)?
+    if !dry_run {
+        for target in targets {
+            if target.path != "v4/cache.db" { continue }
+            // Use the same directory lock and bounded transactions as a live
+            // mount. Never unlink a database or lock under another process.
+            let _ = open_cache(parent, Command { action: .Prune })?
+            defer cache_flush()
+            cache_prune()?
+        }
+        drop_old_caches(base, targets)?
+    }
+    targets
+}
+
+priv fn prune_all(cmd: Command) needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, Storage, Runtime }
+    fails { Fault, std.sys.IoError } {
+    let parent = std.sys.Fs.resolve(home_cache()?)?
+    if parent == "/" { fail invalid("refusing to prune the filesystem root") }
+    let targets: Vec<PruneTarget> = if std.sys.Fs.exists(parent)? {
+        try { prune_existing(parent, cmd.dry_run)? } catch {
+            std.os.Errno { code } => {
+                let detail = (std.os.Errno { code }).message()
+                fail Fault { code, message: "cannot prune $parent. $detail" }
+            },
+            _ => ?,
+        }
+    } else { [] }
+    if cmd.json {
+        let view = PruneReport { directory: parent.clone(), dry_run: cmd.dry_run, targets: move targets }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n")?
+    } else if targets.is_empty() {
+        std.sys.Stdio.write_out("No GHFS caches in $parent\n")?
+    } else {
+        let action = if cmd.dry_run { "Would clear" } else { "Cleared" }
+        for target in targets {
+            std.sys.Stdio.write_out("$action $parent/${target.path} (${usage_text(target.bytes)} before prune)\n")?
+        }
+        std.sys.Stdio.write_out("The v4 limit and GitHub cooldowns are preserved.\n")?
+    }
+}

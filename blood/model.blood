@@ -1,0 +1,41 @@
+namespace bloodfs
+
+/// Physical database bytes, durable byte ceiling, and cached values.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    pub used: u64
+    pub limit: u64
+    pub entries: u64
+}
+
+pub const DEFAULT_MAX_BYTES: u64 = 53_687_091_200
+pub const MIN_CACHE_BYTES: u64 = 65_536
+priv const MAX_CACHE_BYTES: u64 = 17_592_186_044_416
+priv const PAGE_BYTES: u64 = 4096
+priv const MAX_ITEM_BYTES: u64 = 8_388_608
+priv const MAX_KEY_BYTES: u64 = 4096
+
+/// SQLite's page count excludes the temporary rollback journal. Allow one
+/// sector plus a before-image and 8-byte record header for each database page
+/// on small caches. Larger caches use bounded transactions with 32 MiB spare.
+priv fn data_pages(limit: u64) -> u64 {
+    let pages = limit / PAGE_BYTES
+    if pages <= 1 { return 0 }
+    let small = (pages - 1) * 512 / 1025
+    if pages - small <= 8192 { small } else { pages - 8192 }
+}
+
+/// An empty database uses seven pages, including the catalog and payload
+/// roots. Reserve overflow pages for long keys in the index and catalog,
+/// and for SQLite's auto-vacuum pointer maps. Use conservative bounds near
+/// a tiny limit so uncacheable items cannot flush unrelated hot entries.
+priv fn can_fit(pages: u64, key_size: u64, size: u64) -> bool {
+    if pages < 7 { return false }
+    let fixed: u64 = 7 + (pages - 2) / 820
+    if key_size > 960 { fixed += 1 }
+    if key_size > 4000 { fixed += 1 }
+    if fixed > pages { return false }
+    // At most 4,092 bytes of a BLOB fit on an overflow page. The table
+    // leaf retains at least 489 local payload bytes before record headers.
+    size <= 4000 || size <= (pages - fixed) * (PAGE_BYTES - 4) + 448
+}

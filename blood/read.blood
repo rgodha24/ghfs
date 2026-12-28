@@ -1,0 +1,149 @@
+/// File data flows through one block cache for CLI, FUSE and NFS callers.
+namespace bloodfs
+
+priv fn read_block(node: Node, start: u64, offset: u64, length: u64, end: u64) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let key = "blob/${node.oid}/$start"
+    let n = std.num.min(BLOCK_BYTES, node.size - start)
+    if Runtime.mounted() != 0 && start == 0 && node.size <= SMALL_FILE &&
+        node.mode != LINK_MODE && !node.parent.is_empty() {
+        return read_small(node, key, offset, length)?
+    }
+    if blob_hit(node, key, n, offset, length)? is .Some(hit) { return hit }
+    require_network()?
+    read_one(node, key, start, n, offset, length, end)?
+}
+
+// Blocks in one aligned window share a lock. A concurrent seek waits for
+// any overlapping range and rechecks just its own block after publication.
+priv fn lock_window(node: Node, key: str, start: u64) -> i32 needs { Runtime } fails { Fault } {
+    let base = start - start % MAX_RANGE
+    if base == start { acquire(key)? } else { acquire("blob/${node.oid}/$base")? }
+}
+
+priv fn fill_block(node: Node, key: str, start: u64, n: u64, end: u64) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let span = if n == BLOCK_BYTES && node.size > n && node.mode != LINK_MODE {
+        stream_span(node, start, end)?
+    } else { n }
+    let data = fetch_block(node, start, span)?
+    if data.len() != n { fail Fault { code: std.os.EIO, message: "short response from GitHub" } }
+    // If a block cannot fit on disk, still share it between the smaller
+    // FUSE or NFS requests that make up this read. CLI reads are aligned.
+    if node.size > CODEC_MAX && Runtime.mounted() != 0 {
+        cache_put(key, data, .BufferIfFull)?
+    } else { store_blob(key, node.size, data)? }
+    if span > n {
+        let history: [u64; 4] = [0, 0, 0, 0]
+        let _ = Runtime.observe(node.oid, start / BLOCK_BYTES, (start + span - 1) / BLOCK_BYTES, mut history)
+    }
+    data
+}
+
+priv fn read_one(node: Node, key: str, start: u64, n: u64, offset: u64, length: u64, end: u64 = 0) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    let slot = lock_window(node, key, start)?
+    defer Runtime.release(slot)
+    if blob_hit(node, key, n, offset, length)? is .Some(hit) { return hit }
+    let data = fill_block(node, key, start, n, end)?
+    if length == n { return data }
+    data.slice(offset, offset + length)
+}
+
+/// Stop at the next block boundary. A streaming caller can consume the
+/// whole block even if the cache has no space to retain any of it.
+pub fn vfs_read(node: Node, offset: u64, length: u64) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    if node.mode == DIR_MODE { fail Fault { code: std.os.EISDIR, message: "is a directory" } }
+    if offset >= node.size || length == 0 { return [] }
+    let end = offset + std.num.min(length, node.size - offset)
+    let inside = offset % BLOCK_BYTES
+    read_block(node, offset - inside, inside, std.num.min(end - offset, BLOCK_BYTES - inside), end)?
+}
+
+// Files larger than the compression threshold always have raw rows, even
+// their short last block. Read those rows directly into a protocol reply.
+// Check the row length under the same lock as the incremental BLOB read.
+priv fn cached_range(key: str, expected: u64, offset: u64, mut out: [u8])
+    -> bool needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some(size) = locked_payload(key)? else {
+        return Storage.buffer_read(key, expected, offset, mut out) != 0
+    }
+    if size != expected { return false }
+    require_db(Storage.read(offset, mut out))?
+    true
+}
+
+// Both mounts discard the whole reply on error, including a failure after
+// the first block of an unaligned request. Only EOF can shorten a read.
+priv fn vfs_read_into(node: Node, offset: u64, mut out: [u8])
+    -> u64 needs { Storage, Http, Runtime } fails { Fault } {
+    if node.mode == DIR_MODE { fail Fault { code: std.os.EISDIR, message: "is a directory" } }
+    if offset >= node.size || out.len == 0 { return 0 }
+    if node.size <= CODEC_MAX {
+        let bytes = vfs_read(node, offset, out.len)?
+        return std.slice.copy_bytes(mut out, bytes)
+    }
+    Runtime.break_scan()
+    let count = std.num.min(out.len, node.size - offset)
+    let used: u64 = 0
+    while used < count {
+        let pos = offset + used
+        let inside = pos % BLOCK_BYTES
+        let start = pos - inside
+        let size = std.num.min(BLOCK_BYTES, node.size - start)
+        let n = std.num.min(count - used, size - inside)
+        let key = "blob/${node.oid}/$start"
+        if !cached_range(key, size, inside, mut out[used..used+n])? {
+            require_network()?
+            let slot = lock_window(node, key, start)?
+            defer Runtime.release(slot)
+            if !cached_range(key, size, inside, mut out[used..used+n])? {
+                let bytes = fill_block(node, key, start, size, offset + count)?
+                let _ = std.slice.copy_bytes(mut out[used..used+n], bytes[inside..inside+n])
+            }
+        }
+        used += n
+    }
+    count
+}
+
+// Both filesystem protocols require one complete target. In particular,
+// libfuse takes a NUL-terminated string and would silently serve a prefix.
+priv fn vfs_readlink(node: Node, limit: u64) -> Vec<u8> needs { Storage, Http, Runtime } fails { Fault } {
+    if node.size > limit || node.size > BLOCK_BYTES {
+        fail Fault { code: std.os.ENAMETOOLONG, message: "symbolic link target too long" }
+    }
+    if Runtime.mounted() != 0 { Runtime.break_scan() }
+    let target = vfs_read(node, 0, node.size)?
+    if target.is_empty() || std.bytes.count_byte(target, 0) != 0 {
+        fail Fault { code: std.os.EIO, message: "invalid symbolic link target" }
+    }
+    target
+}
+
+test "unpersisted ranges are bounded and cannot survive a cache reopen" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-stream")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        cache_limit(MIN_CACHE_BYTES)?
+        let bytes: [u8; 5] = [0; 5]
+        for i in 0..5u64 {
+            let data = Vec.filled<u8>(BLOCK_BYTES, (i + 1).to_u8())
+            cache_put("block/$i", data, .BufferIfFull)?
+            assert cache_get("block/$i")? is .None
+            assert cached_range("block/$i", BLOCK_BYTES, BLOCK_BYTES - 5, mut bytes)?
+            assert bytes[0] == (i + 1).to_u8() && bytes[4] == bytes[0]
+        }
+        assert !cached_range("block/0", BLOCK_BYTES, 0, mut bytes)?
+        assert cached_range("block/1", BLOCK_BYTES, 0, mut bytes)?
+        assert !cached_range("block/1", BLOCK_BYTES - 1, 0, mut bytes)?
+        assert !cached_range("block/1", BLOCK_BYTES, BLOCK_BYTES - 4, mut bytes)?
+        cache_open(path)?
+        assert !cached_range("block/4", BLOCK_BYTES, 0, mut bytes)?
+    }
+}

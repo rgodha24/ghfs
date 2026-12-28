@@ -1,0 +1,110 @@
+/// An NFS cookie counts names after "." and "..". Keep a bounded window of
+/// sorted, escaped refs in the existing NFS handle pool. A missing slot is
+/// just a cache miss. No client has to close a listing to release storage.
+namespace bloodfs
+
+priv struct NfsNames {
+    refs: bool = false
+    first: u64 = 0
+    count: u64 = 0
+    stamp: u64 = 0
+    values: Vec<str> = []
+    key: Option<Vec<u8>> = .None
+    width: u64 = 0
+}
+
+priv fn nfs_ref_key(path: str, header: [u8]) -> Option<Vec<u8>> {
+    if header.len != 24 || !std.bytes.eq(header[0..4], "GRF3") { return .None }
+    let digest = std.hash.blake3("ref names $path ${std.enc.hex_str(header)}")
+    let key = std.slice.to_vec(digest[0..16])
+    key[2] = 255 // Header keys cannot coincide with a chunk index.
+    .Some(move key)
+}
+
+// Adjacent chunks use different sets in the four-way 1,024-set pool.
+// Keep 104 bits of the path and generation fingerprint in every key.
+priv fn nfs_chunk(mut key: Vec<u8>, index: u64) {
+    key.put_u16_be(0, (index & 65535).to_u16())
+    key[2] = (index >> 16).to_u8()
+}
+
+priv fn nfs_save_names(names: NfsNames, start: u64) needs { NfsMemory } {
+    let .Some(id) = names.key else { return }
+    let key = id.clone()
+    let width = names.width
+    let data = std.bytes.Bytes.with_capacity(1024)
+    let first = start / width
+    for index in first..std.num.min(first + 1024, (names.count + width - 1) / width) {
+        data.clear()
+        for i in index * width..std.num.min(names.count, (index + 1) * width) {
+            let name = names.values[i]
+            data.push_byte(name.len().to_u8())
+            data.push_str(name)
+        }
+        nfs_chunk(mut key, index)
+        NfsMemory.put(key, data)
+    }
+    data.clear()
+    data.push_u64_le(names.stamp)
+    data.push_u64_le(names.count)
+    data.push_u64_le(width)
+    NfsMemory.put(id, data)
+}
+
+priv fn nfs_load_names(move key: Vec<u8>, first: u64, limit: u64) -> Option<NfsNames> needs { NfsMemory } {
+    let buf: [u8; 1024] = [0; 1024]
+    if NfsMemory.get(key, mut buf) != 24 { return .None }
+    let stamp = std.bytes.load_u64_le(buf, 0)
+    let count = std.bytes.load_u64_le(buf, 8)
+    let width = std.bytes.load_u64_le(buf, 16)
+    if width == 0 || width > 1024 || count > MAX_ITEM_BYTES / 25 || first > count { return .None }
+    let end = std.num.min(first + limit, count)
+    let values: Vec<str> = Vec.with_capacity(end - first)
+    for index in first / width..(end + width - 1) / width {
+        nfs_chunk(mut key, index)
+        let n = NfsMemory.get(key, mut buf)
+        if n == 0 { return .None }
+        let r = std.bytes.Reader.new(buf[0..n])
+        for i in index * width..std.num.min(end, (index + 1) * width) {
+            let size = r.u8() ?? return .None
+            let name = r.take(size.to_u64()) ?? return .None
+            if i >= first { values.push(std.bytes.to_str(name) ?? return .None) }
+        }
+    }
+    .Some(NfsNames { refs: true, first, count, stamp, values: move values })
+}
+
+priv fn nfs_names(path: str, cookie: u64, count: u64, plus: bool) -> NfsNames
+    needs { Storage, Http, Runtime, NfsMemory } fails { Fault } {
+    let addr = address(path)?
+    let names: Vec<str> = []
+    let key: Option<Vec<u8>> = .None
+    let first = std.num.max(2, cookie) - 2
+    if addr.repo.is_empty() {
+        for entry in move vfs_list(path)? { names.push(move entry.name) }
+    } else {
+        // Continuations identify one atomically published generation.
+        // They can use it while a background refresh holds the fetch lock.
+        if cookie != 0 && cache_read("refs/${addr.repo}", 0, 24)? is .Some(header)
+            && nfs_ref_key(path, header) is .Some(id) {
+            // The shortest ref row takes 28 bytes plus two absent optional
+            // fields for READDIRPLUS. Include one more for the budget check.
+            let limit = count / (if plus { 36 } else { 28 }) + 1
+            if nfs_load_names(move id, first, limit) is .Some(hit) {
+                check_ref_listing(addr.repo)?
+                return hit
+            }
+        }
+        let list = refs(addr.repo)?
+        names = short_names(list)
+        if names.len() >= 64 { key = nfs_ref_key(path, list.generation) }
+    }
+    let stamp = std.hash.xxh64(path, names.len() + 2)
+    let longest: u64 = 0
+    for name in names {
+        stamp = std.hash.xxh64(name, stamp)
+        longest = std.num.max(longest, name.len())
+    }
+    NfsNames { refs: !addr.repo.is_empty(), stamp, count: names.len(), values: move names,
+        key: move key, width: 1024 / (longest + 1) }
+}

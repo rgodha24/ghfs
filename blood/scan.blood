@@ -1,0 +1,600 @@
+/// Trigger small Git packs only after actual reads establish a scan. A plain
+/// CLI call, a directory enumeration or a random seek never preloads a pack.
+namespace bloodfs
+
+priv const SMALL_FILE: u64 = 65_536
+
+priv fn scan_snapshot(node: Node) -> u64 {
+    std.hash.xxh64(node.commit, std.hash.xxh64(node.repo, 0))
+}
+
+// Keep random access at one block. A mounted reader has to miss on three
+// successive blocks before we read ahead. A CLI range supplies its own end,
+// but let a pipe close after the first block before growing the transfer.
+priv fn stream_span(node: Node, start: u64, requested_end: u64) -> u64
+    needs { Storage, Runtime } fails { Fault } {
+    let end = std.num.min(node.size, start - start % MAX_RANGE + MAX_RANGE)
+    if Runtime.mounted() != 0 {
+        let index = start / BLOCK_BYTES
+        let history: [u64; 4] = [0, 0, 0, 0]
+        if Runtime.observe(node.oid, index, index, mut history) == 0 || history[2] > 2000 ||
+            history[0] + 2 != index || history[1] + 1 != index { return BLOCK_BYTES }
+    } else {
+        if start == 0 { return BLOCK_BYTES }
+        end = std.num.min(end, requested_end)
+    }
+    if end <= start + BLOCK_BYTES || cache_stats()?.limit < 16_777_216 { return BLOCK_BYTES }
+    let next = start + BLOCK_BYTES
+    while next < end {
+        if cache_read("blob/${node.oid}/$next", 0, 0)? is .Some(_) { break }
+        next += std.num.min(BLOCK_BYTES, node.size - next)
+    }
+    next - start
+}
+
+// Linux can satisfy part of a repeated search directly from its page
+// cache. If a short gap would otherwise invalidate the pattern, check
+// which intervening files are already local. Never probe the network.
+priv fn observed_filter(parent: str, a: u64, b: u64, pos: u64, history: FileHistory) -> Option<ScanFilter>
+    needs { Storage } fails { Fault } {
+    let lo = std.num.min(a, pos)
+    let span = std.num.max(a, pos) - lo + 1
+    let .Some(rows) = cached_children(parent, lo, span)? else { return .None }
+    if rows.len() != span { return .None }
+    if scan_filter(rows, b - lo, history) is .Some(filter) { return .Some(move filter) }
+    if history.listed_ms > 2000 || span > 12 { return .None }
+    let skipped = false
+    for i in 1..span-1 {
+        if i == b - lo || !scannable(rows[i]) { continue }
+        if cache_read("blob/${rows[i].oid}/0", 0, 0)? is .Some(_) {
+            rows[i].size = 0
+            skipped = true
+        }
+    }
+    if !skipped { return .None }
+    scan_filter(rows, b - lo, history)
+}
+
+// A continuation must start at the first eligible uncached file in the
+// new folder. An out-of-order read spends the hint without using it.
+priv fn at_edge(parent: str, count: u64, pos: u64, direction: i32, filter: ScanFilter) -> bool
+    needs { Storage } fails { Fault } {
+    let start = if direction > 0 { 0 } else { pos + 1 }
+    let n = if direction > 0 { pos } else { count - start }
+    if n == 0 { return true }
+    if n >= PACK_WANTS { return false }
+    let .Some(prefix) = cached_children(parent, start, n)? else { return false }
+    if prefix.len() != n { return false }
+    for entry in prefix {
+        if !entry.name.starts_with(".") && scannable(entry) && matches_filter(filter, entry.name) &&
+            cache_read("blob/${entry.oid}/0", 0, 0)? is .None { return false }
+    }
+    true
+}
+
+// A search can spend more time starting a transfer per tiny folder than
+// reading the entire source tree. After consuming one batch and starting
+// another in the same recursive walk, consider the other small files under
+// that walk's root. Never fetch metadata to make a prediction. If the walk
+// is large, incomplete, or subject to ignore rules, stay in this folder.
+priv fn related_files(node: Node, scope: ScanScope, filter: ScanFilter, sustained: bool, demand: u64,
+    sibling: bool, isolated: bool, measure: bool = false) -> Vec<Entry>
+    needs { Storage } fails { Fault } {
+    // An unread rule in the common parent narrows the scope to this
+    // directory. Its children are not siblings in the confirmed walk.
+    if scope.root.is_empty() || (sibling && scope.root == node.parent) { return [] }
+    let folders: Vec<str> = [scope.root.clone()]
+    let files: Vec<Entry> = []
+    let i: u64 = 0
+    let examined: u64 = 0
+    let bytes: u64 = 0
+    let level_end: u64 = 1
+    let descend = true
+    while i < folders.len() {
+        // For short walks stay at the depth already reached. Many tiny
+        // subdirectories can otherwise add up to a large unseen branch.
+        if i == level_end {
+            level_end = folders.len()
+            descend = !sibling && ((!measure && demand >= 16) || !(try folders.index_of(node.parent)).is_ok())
+        }
+        let oid = folders[i].clone()
+        i += 1
+        let key = if oid == node.commit { root_key(node.repo, oid) } else { page_key(node.repo, oid) }
+        let count = cached_directory_count(key)? ?? return []
+        // Narrow observations and unmeasured guesses can extend
+        // only to other small folders.
+        if (sibling || isolated || measure) && oid != scope.root && count > 8 { continue }
+        // Skip a wide, unrelated subtree. Neither read its entries nor
+        // abandon the other small leaves in an established walk.
+        if count > PACK_WANTS && oid != scope.root && oid != node.parent { continue }
+        examined += count
+        if count > PACK_WANTS || examined > 1024 { return [] }
+        let .Some(rows) = cached_children(key, 0, count)? else { return [] }
+        if rows.len() != count { return [] }
+        if oid != scope.root && (rows.any { e => ignore_file(e.name) }) { continue }
+        // A walk through two tiny packages is weak evidence for reading
+        // a much larger sibling. Limit each new folder by matching files,
+        // so a narrow filter can still cover a mixed-language tree.
+        let selected = rows.count { e => scannable(e) && predictable(scope, e.name) &&
+            matches_filter(filter, e.name) }
+        let eligible = if isolated { selected <= 3 && oid != scope.root } else { sustained || selected <= 16 }
+        for entry in move rows {
+            if !predictable(scope, entry.name) { continue }
+            if entry.mode == DIR_MODE {
+                if !descend || (try folders.index_of(entry.oid)).is_ok() { continue }
+                // At most 32 descendants below the walk root.
+                if folders.len() > 32 { return [] }
+                folders.push(move entry.oid)
+            } else if eligible && oid != node.parent && (!(sibling || measure) || oid != scope.root) &&
+                scannable(entry) && matches_filter(filter, entry.name) {
+                if measure {
+                    if entry.size != UNKNOWN_SIZE || entry.oid == EMPTY_BLOB { continue }
+                } else {
+                    if entry.size > SMALL_FILE { continue }
+                    bytes += entry.size
+                }
+                if bytes > BATCH_BYTES || (!sustained && (bytes > PACK_BYTES ||
+                    files.len() >= PACK_WANTS || files.len() >= std.num.max(32, 8 * demand))) {
+                    return []
+                }
+                files.push(move entry)
+            }
+        }
+    }
+    if (try folders.index_of(node.parent)).is_ok() { files } else { [] }
+}
+
+// A long source scan can include a few files just above the small-file
+// cutoff. Only widen for an extension actually read here. Check at most
+// one other name from the local page, never a speculative size probe.
+priv fn recent_extension(name: str, node: Node, parent: str, prior: u64) -> bool
+    needs { Storage } fails { Fault } {
+    let extension = file_suffix(name)
+    if extension.is_empty() { return false }
+    if node.path.ends_with(extension) { return true }
+    if std.num.max(node.ordinal, prior) - std.num.min(node.ordinal, prior) > 8 { return false }
+    let .Some(rows) = cached_children(parent, prior, 1)? else { return false }
+    rows.len() == 1 && rows[0].name.ends_with(extension)
+}
+
+// Workers reading distant sections of a wide listing can reserve
+// disjoint packs concurrently. Keep nearby streams coordinated.
+priv fn disjoint_scan(history: FileHistory, recent: [u64], pos: u64) -> bool {
+    if history.width <= PACK_WANTS || history.listed_ms > 2000 || history.same_reader == 0 { return false }
+    for i in 0..history.count {
+        if history.same_reader & (1u64 << i) == 0 &&
+            std.num.max(pos, recent[i]) - std.num.min(pos, recent[i]) >= 16 { return true }
+    }
+    false
+}
+
+priv fn scan_block(node: Node, key: str, offset: u64, length: u64, direction: i32, a: u64, b: u64,
+    history: FileHistory, recent: [u64], root: [u8], leaf_suffix: str = "")
+    -> Option<Vec<u8>> needs { Storage, Http, Runtime } fails { Fault } {
+    let pos = node.ordinal
+    // The nonblocking per-blob reservations still cover the entire transfer.
+    let held: Vec<i32> = []
+    if !disjoint_scan(history, recent, pos) { held.push(acquire("scan/${node.parent}")?) }
+    defer release_group(held)
+    if !claim(key, mut held)? { return .None }
+    if blob_hit(node, key, node.size, offset, length)? is .Some(hit) { return .Some(move hit) }
+    let parent = if node.parent == node.commit { root_key(node.repo, node.parent) }
+        else { page_key(node.repo, node.parent) }
+    let count = cached_directory_count(parent)? ?? return .None
+    if count <= pos { return .None }
+    let isolated = !leaf_suffix.is_empty()
+    let continuing = isolated || (history.prior_count >= 2 && history.prior_ms <= 250)
+    let previous = if continuing { history.prior_count } else { history.window }
+    let filter = if isolated { ScanFilter { suffix: leaf_suffix.clone() } } else if a == pos {
+        let expected = if continuing { history.prior_suffix } else { history.suffix }
+        let suffix = if expected != 0 { file_suffix(node.path) } else { "" }
+        if suffix_key(suffix) != expected { return .None }
+        ScanFilter { suffix: move suffix }
+    } else {
+        observed_filter(parent, a, b, pos, history)? ?? return .None
+    }
+    let short = count <= PACK_WANTS && history.listed_ms <= 2000
+    let began_at_edge = (continuing || short) && at_edge(parent, count, a, direction, filter)?
+    if continuing && !began_at_edge { return .None }
+    let remaining = if direction < 0 { pos + 1 } else { count - pos }
+    let limit = cache_stats()?.limit
+    let (window, budget) = scan_window(limit, previous, remaining)
+    if window == 0 || (isolated && limit < 33_554_432) || !blob_wants_enabled(node.repo)? { return .None }
+    // Two workers can each start at a different listed leaf and skip
+    // nonmatching files. Only an independent pair of matching suffixes
+    // and directions can join those leaves under their closest ancestor.
+    let team_root: [u8; 40] = [0; 40]
+    let team = !continuing && short && began_at_edge && a == b &&
+        ((history.parallel != 0 && history.same_reader != 0) || (history.width == 0 && history.count == 1)) &&
+        std.num.max(a, pos) - std.num.min(a, pos) > 1 && count >= 8 && !filter.stem &&
+        filter.alternate.is_empty() && filter.suffix.starts_with(".") && !node.path.starts_with(".") &&
+        !node.path.contains("/.") && limit >= 33_554_432 &&
+        Runtime.matching_filter(node.parent, scan_snapshot(node), suffix_key(filter.suffix), direction, mut team_root) != 0
+    let scope = if team { scan_scope(node, team_root)? ?? return .None }
+        else { scan_scope(node, root)? ?? return .None }
+    // A walk from an edge of a freshly listed, short directory can often
+    // finish in one transfer. Keep the initial 1 MiB byte budget even when
+    // many tiny entries fit. Interior reads still start with 32 neighbors.
+    let edge = if direction > 0 { 0 } else { count - 1 }
+    let split = false
+    if scope.limited {
+        if continuing || history.count < 2 { return .None }
+        window = 8
+        budget = std.num.min(budget, 262_144)
+    } else if short && limit >= 33_554_432 {
+        // Parallel walkers split short listings into separate runs. If a
+        // worker already read the edge, include the intervening matches in
+        // this request too, with the same filter and the same byte budget.
+        if history.width != 0 && !began_at_edge && history.count >= 2 &&
+            history.same_reader != (1u64 << history.count) - 1 {
+            for i in 0..history.count {
+                if recent[i] == edge { split = true; break }
+            }
+        }
+        if began_at_edge || split { window = PACK_WANTS }
+    }
+    // When a recursive walk reaches an adjacent source/header pair at
+    // the very edge of a wide directory, use up to 96 matching entries
+    // within the original 1 MiB. Other extensions still need real reads.
+    if !scope.limited && history.width == count && count > PACK_WANTS && a == edge &&
+        (a + 1 == pos || pos + 1 == a) && history.same_reader != 0 && a == b && history.listed_ms <= 2000 &&
+        limit >= 33_554_432 && !filter.alternate.is_empty() && !node.path.starts_with(".") &&
+        !node.path.contains("/.") && Runtime.wide_walk(node.parent, scan_snapshot(node), history.listing) != 0 {
+        window = PACK_WANTS
+    }
+    let lookahead = if filter.suffix.is_empty() { window } else { PACK_WANTS }
+    let n = if split { count } else { std.num.min(lookahead, remaining) }
+    let start = if split { 0 } else if direction > 0 { pos } else { pos + 1 - n }
+    let .Some(rows) = cached_children(parent, start, n)? else { return .None }
+    if rows.len() != n { return .None }
+    scope.hidden = rows[pos-start].name.starts_with(".")
+    if scope.hidden {
+        if continuing { return .None }
+        scope.root = ""
+    }
+    if b != pos && !scope.excludes.is_empty() { check_exceptions(mut scope, parent, b, rows[pos-start].name)? }
+    let complete = !split && n == remaining
+    let wants: Vec<Entry> = []
+    let unknown: Vec<(Entry, u8)> = []
+    let guesses = measurement_window(history, limit)
+    // A fully consumed window can start a small leaf at its first match.
+    // Two matching walks can also return to a slightly wider parent
+    // with the same extension. Anonymous clients have no task width.
+    let branch = history.repeated != 0 && history.prior_count >= 3 && filter.suffix.starts_with(".") &&
+        count <= 16 && !scope.root.is_empty() && history.count == 0
+    let tiny = !isolated && !split && began_at_edge && history.width == count && count >= 3 &&
+        (count <= 8 || branch) && limit >= 33_554_432 && !filter.stem && filter.alternate.is_empty()
+    let following = tiny && continuing && history.count == 0 && history.prior_count <= 8
+    let measure = history.listed_ms <= 2000 && ((history.count != 0 && !continuing) || following) &&
+        !scope.limited && !scope.hidden && rows[pos-start].size == UNKNOWN_SIZE
+    let keys: Vec<str> = []
+    let distances: Vec<u8> = []
+    let seen = Map.new<str, bool>()
+    let total: u64 = 0
+    let last = pos
+    let wider = history.step == direction && history.window >= 16 && history.count >= 3 &&
+        history.listed_ms <= 2000 && limit >= 33_554_432 && !scope.limited && !scope.hidden
+    let expanded: u64 = 0
+    for distance in 0..rows.len() {
+        let i = if distance >= remaining {
+            if direction > 0 { distance - remaining } else { count - 1 - (distance - remaining) }
+        } else if direction > 0 { pos + distance } else { pos - distance }
+        if i - start >= rows.len() { return .None }
+        let entry = rows[i - start]
+        if distance != 0 && !predictable(scope, entry.name) { continue }
+        if !matches_filter(filter, entry.name) { continue }
+        // Prefer known lengths, including those measured by an earlier
+        // stat. Never issue a speculative HEAD. Keep a separate shortlist
+        // in case the entire remainder has no known sizes.
+        if entry.size == UNKNOWN_SIZE && entry.mode != LINK_MODE {
+            if distance == 0 { entry.size = node.size }
+            else if cached_length("length/${entry.oid}")? is .Some(size) { entry.size = size }
+            else {
+                // Split walks can wrap at the directory edge. Only consider
+                // unknown files ahead in this reader's observed direction.
+                if measure && distance < remaining && entry.mode != DIR_MODE &&
+                    entry.oid != EMPTY_BLOB && unknown.len() < guesses - 1 {
+                    unknown.push((entry.clone(), distance.to_u8()))
+                }
+                continue
+            }
+        }
+        if distance == 0 && (entry.oid != node.oid || entry.size != node.size) { return .None }
+        if entry.mode == DIR_MODE || entry.mode == LINK_MODE || entry.size == 0 ||
+            entry.size > 2 * SMALL_FILE || seen.contains(entry.oid) { continue }
+        if entry.size > SMALL_FILE {
+            if !wider || expanded >= 4 || !recent_extension(entry.name, node, parent, recent[0])? { continue }
+            expanded += 1
+        }
+        if total + entry.size > budget { complete = false; break }
+        let item = "blob/${entry.oid}/0"
+        if distance != 0 {
+            if !claim(item, mut held)? { continue }
+            if cache_read(item, 0, 0)? is .Some(_) {
+                // A late worker filling a gap just behind a previous batch
+                // must not jump over that batch into another window.
+                if history.width > PACK_WANTS && distance <= 8 &&
+                    history.same_reader != (1u64 << history.count) - 1 { return .None }
+                continue
+            }
+        }
+        last = i
+        total += entry.size
+        seen.insert(entry.oid.clone(), true)
+        distances.push(distance.to_u8())
+        keys.push(move item)
+        wants.push(entry.clone())
+        if wants.len() == window && distance + 1 < n { complete = false; break }
+    }
+    if wants.is_empty() || keys[0] != key { return .None }
+    // Only a real read in a listed, proven scan can measure neighbors
+    // this way. Budget 64 KiB per guess and verify the whole group.
+    // Never submit unmeasured files to the parallel collector.
+    if wants.len() == 1 && !unknown.is_empty() && blob_wants_enabled(node.repo, true)? {
+        let matches = if tiny && complete { rows.count { e => matches_filter(filter, e.name) } } else { 0 }
+        // Two completed leaves can share the existing measurement budget
+        // with cached siblings. A zero distance marks a nonlocal candidate.
+        // Do not count it as demand or extend a partial local pack.
+        if following && history.repeated != 0 && history.prior_count >= 3 &&
+            matches >= 3 && matches == unknown.len() + 1 {
+            if count > 8 { scope.root = node.parent.clone() }
+            let demand = history.prior_count + matches
+            for entry in move related_files(node, scope, filter, false, demand, false, false, true)? {
+                unknown.push((move entry, 0))
+            }
+        }
+        for (entry, delta) in move unknown {
+            if total + SMALL_FILE > budget || (delta == 0 && distances.len() != matches) { break }
+            if seen.contains(entry.oid) { continue }
+            let item = "blob/${entry.oid}/0"
+            if !claim(item, mut held)? || cache_read(item, 0, 0)? is .Some(_) ||
+                cached_length("length/${entry.oid}")? is .Some(_) { continue }
+            total += SMALL_FILE
+            if delta != 0 { distances.push(delta) }
+            seen.insert(entry.oid.clone(), true)
+            keys.push(move item)
+            wants.push(move entry)
+        }
+        if wants.len() < 2 { return .None }
+        let answer = read_batch(node, keys, wants, offset, length, true)?
+        if answer.is_some() {
+            let span = distances[distances.len() - 1].to_u64()
+            let boundary = if direction > 0 { pos + span } else { pos - span }
+            Runtime.file_batch(node.parent, scan_snapshot(node), history.listing, pos, boundary, distances,
+                suffix_key(filter.suffix), if distances.len() == matches { 1 } else { 0 })
+        }
+        return answer
+    }
+    // Require two fully consumed windows in distinct folders before
+    // growing the object count for a sustained scan of tiny files.
+    let sustained = history.repeated != 0 && history.prior_count >= 32 && wants.len() >= 16
+    // NFS lacks task IDs. After an intervening parent read, require a
+    // complete small batch in this folder and cap the whole transfer.
+    let sibling = history.sibling != 0
+    let max_bytes = if isolated { PACK_BYTES / 8 } else if sibling { PACK_BYTES / 4 } else { PACK_BYTES }
+    if isolated && (!complete || wants.len() > 3 || total > max_bytes || scope.root.is_empty() ||
+        scope.root == node.parent || !predictable(scope, rows[pos-start].name)) { return .None }
+    if sibling && (!complete || wants.len() < 3 || total > max_bytes) { return .None }
+    let grouped = continuing || (team && !scope.limited && wants.len() >= 2)
+    if grouped && complete && limit >= 33_554_432 && (wants.len() < 16 || sustained) && total < max_bytes {
+        let max_wants = if isolated { 8 } else if sibling { wants.len() + 12 }
+            else if sustained { TINY_WANTS } else { PACK_WANTS }
+        let demand = (if team { 2 } else { history.prior_count }) + wants.len()
+        for entry in move related_files(node, scope, filter, sustained, demand, sibling, isolated)? {
+            if seen.contains(entry.oid) { continue }
+            if total + entry.size > max_bytes || wants.len() >= max_wants { break }
+            let item = "blob/${entry.oid}/0"
+            if !claim(item, mut held)? || cache_read(item, 0, 0)? is .Some(_) { continue }
+            total += entry.size
+            seen.insert(entry.oid.clone(), true)
+            keys.push(move item)
+            wants.push(move entry)
+        }
+    }
+    if wants.len() < 2 { return .None }
+    let result = if history.parallel != 0 && limit >= 33_554_432 && total < PACK_BYTES && wants.len() < TINY_WANTS &&
+        Http.raw_wait_us() >= 4_000 {
+        gather_batches(node, mut keys, mut wants, offset, length)?
+    } else { read_batch(node, keys, wants, offset, length)? }
+    // A split pack wraps around the directory. Its final want is not
+    // a frontier. Record the original direction for a broad walk, with
+    // the boundary at the far edge so it cannot extend this window.
+    if split {
+        if !filter.suffix.is_empty() || distances.len() < 16 { return result }
+        last = if direction > 0 { count - 1 } else { 0 }
+        if last == pos { return result }
+    }
+    if result.is_some() && !scope.hidden && !isolated {
+        Runtime.file_batch(node.parent, scan_snapshot(node), history.listing, pos, last, distances, suffix_key(filter.suffix),
+            if complete && !scope.limited && !filter.stem && filter.alternate.is_empty() && began_at_edge { 1 } else { 0 })
+    }
+    result
+}
+
+// An earlier pack can cover an entire later directory. Track real reads
+// through that directory too. Any skipped or out-of-order position cancels
+// the continuation. On a hit alone there is no transfer or new claim.
+priv fn observe_cached_walk(node: Node, history: FileHistory) needs { Storage, Runtime } fails { Fault } {
+    let width = history.width
+    let pos = node.ordinal
+    // Anonymous NFS readers have no task-specific width. Only consult
+    // local metadata after an uninterrupted, broad, fully consumed batch.
+    if width == 0 && history.count == 0 && history.prior_count >= 16 && history.prior_ms <= 100 {
+        let key = if node.parent == node.commit { root_key(node.repo, node.parent) }
+            else { page_key(node.repo, node.parent) }
+        width = cached_directory_count(key)? ?? return
+        if width < 16 { return }
+    }
+    if history.count != 0 || width < 3 || width > PACK_WANTS || (pos != 0 && pos + 1 != width) ||
+        history.listed_ms > 2000 || Runtime.offline() != 0 { return }
+    let suffix: u64 = 0
+    if width <= 8 {
+        // Small single-language directories are often grouped several
+        // at a time. Preserve their extension for the next filtered walk.
+        let ext = file_suffix(node.path)
+        if ext.is_empty() { return }
+        let key = if node.parent == node.commit { root_key(node.repo, node.parent) }
+            else { page_key(node.repo, node.parent) }
+        let .Some(entries) = cached_children(key, 0, width)? else { return }
+        if entries.len() != width { return }
+        suffix = suffix_key(ext)
+        for e in entries {
+            if !scannable(e) || e.name.starts_with(".") { return }
+            if !e.name.ends_with(ext) {
+                // A previous batch covered a complete mixed-language
+                // directory. A new unfiltered continuation still requires
+                // the task to consume every position in sequence.
+                if history.repeated == 0 || history.prior_count < 3 || history.prior_ms > 250 ||
+                    history.prior_suffix != 0 || (history.prior_step > 0) != (pos == 0) { return }
+                suffix = 0
+            }
+        }
+    } else {
+        if history.prior_count < 16 || history.prior_ms > 250 || width < 16 ||
+            (history.prior_step == 1 && pos != 0) || (history.prior_step == -1 && pos == 0) { return }
+        suffix = history.prior_suffix
+        if suffix != 0 && suffix_key(file_suffix(node.path)) != suffix { return }
+    }
+    let distances: [u8; 96] = [0; 96]
+    for i in 0..width { distances[i] = i.to_u8() }
+    Runtime.file_batch(node.parent, scan_snapshot(node), history.listing, pos, width - 1 - pos, distances[0..width], suffix, 1)
+}
+
+// Some filters read only one file per directory. Require a matching
+// extension on three consecutive reads in freshly listed tiny folders.
+// Repeated names, prefixes or endings can be narrower filters such as
+// "main.rs", "test_*.py" and "*_test.go". Keep those reads individual.
+priv fn leaf_filter(node: Node, name: str, mut root: [u8]) -> str needs { Runtime } {
+    let suffix = file_suffix(name)
+    if suffix.is_empty() || node.path.starts_with(".") || node.path.contains("/.") || node.parent == node.commit { return "" }
+    let token = stem_suffix(name)
+    let last = if token.is_empty() { suffix_key(name) } else { suffix_key(token) }
+    let prefix: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || c == '-' || c == '.' {
+            if i > 1 { prefix = suffix_key(name[0..i]) }
+            break
+        }
+    }
+    if Runtime.leaf_visit(node.parent, scan_snapshot(node), suffix_key(suffix), last, prefix, mut root) == 0 { return "" }
+    suffix
+}
+
+// A lone reader starts immediately. Once reads overlap, the other callers
+// can combine up to eight actual misses without predicting a directory walk.
+priv fn read_small(node: Node, key: str, offset: u64, length: u64) -> Vec<u8>
+    needs { Storage, Http, Runtime } fails { Fault } {
+    // Search tools inspect ignore files before choosing their inputs. A
+    // hidden file must never seed a scan of its visible neighbors.
+    let base = if std.bytes.rfind_byte(node.path, '/') is .Some(slash) { slash + 1 } else { 0 }
+    if base < node.path.len() && (node.path.byte(base) == 0 ||
+        (node.path.byte(base) == '.' && ignore_file(node.path[base..node.path.len()]))) {
+        Runtime.break_scan()
+        if blob_hit(node, key, node.size, offset, length)? is .Some(hit) { return hit }
+        require_network()?
+        return read_one(node, key, 0, node.size, offset, length)?
+    }
+    // Observe hits as well as misses. Reaching the end of a predicted
+    // pack confirms demand. Merely fetching the pack cannot grow a scan.
+    let pos = node.ordinal
+    let recent: [u64; 8] = [0; 8]
+    let root: [u8; 40] = [0; 40]
+    let history = Runtime.file_position(node.parent, scan_snapshot(node), pos, mut recent, mut root)
+    let leaf_suffix = if history.count == 0 && history.width >= 2 && history.width <= 8 && history.listed_ms <= 2000 &&
+        history.prior_count == 0 && base < node.path.len() {
+        leaf_filter(node, node.path[base..node.path.len()], mut root)
+    } else { "" }
+    if blob_hit(node, key, node.size, offset, length)? is .Some(hit) {
+        if base < node.path.len() && node.path.byte(base) != '.' { observe_cached_walk(node, history)? }
+        return hit
+    }
+    require_network()?
+    let (direction, a, b) = file_run(history, recent, pos)
+    let nearby = history.count > 0 && std.num.max(b, pos) - std.num.min(b, pos) <= 4
+    if direction != 0 {
+        if scan_block(node, key, offset, length, direction, a, b, history, recent, root)? is .Some(hit) { return hit }
+    }
+    if !leaf_suffix.is_empty() {
+        if scan_block(node, key, offset, length, 1, pos, pos, history, recent, root, leaf_suffix)? is .Some(hit) { return hit }
+    }
+    if nearby && history.parallel == 0 { return read_one(node, key, 0, node.size, offset, length)? }
+    // A search may touch only one file per directory. Those misses can
+    // share a pack containing just the requested files. On a fast CDN
+    // connection the pack overhead outweighs the saved round trips.
+    if Http.raw_wait_us() < 4_000 { return read_one(node, key, 0, node.size, offset, length)? }
+    let ids: [u8; 320] = [0; 320]
+    let sizes: [u64; 9] = [0; 9]
+    let slot = Runtime.collect(node.repo, node.oid, node.size, mut ids, mut sizes)
+    if slot != 0 && sizes[0] == 1 {
+        defer Runtime.complete(slot)
+        return read_one(node, key, 0, node.size, offset, length)?
+    }
+    if slot != 0 {
+        // Release the whole group before falling back to unrelated single
+        // transfers. A slow fallback must not stall its former peers.
+        defer Runtime.complete(slot)
+        if sizes[0] > 8 || sizes[0] < 2 { fail bad_page() }
+        let held: Vec<i32> = []
+        defer release_group(held)
+        if cache_stats()?.limit >= 2_097_152 && blob_wants_enabled(node.repo)? && claim(key, mut held)? {
+            if blob_hit(node, key, node.size, offset, length)? is .Some(hit) { return hit }
+            let keys: Vec<str> = []
+            let wants: Vec<Entry> = []
+            for i in 0..sizes[0] {
+                let oid = std.bytes.to_str(ids[i*40..i*40+40]) ?? fail bad_page()
+                let item = "blob/$oid/0"
+                if i != 0 && (!claim(item, mut held)? || cache_read(item, 0, 0)? is .Some(_)) { continue }
+                keys.push(move item)
+                wants.push(Entry { name: "", mode: 0o100400, size: sizes[i+1], oid: move oid })
+            }
+            if wants.len() > 1 && keys[0] == key && wants[0].size == node.size &&
+                read_batch(node, keys, wants, offset, length)? is .Some(hit) { return hit }
+        }
+    }
+    // Followers check the published row under the usual cross-process lock.
+    // A failed or uncacheable batch is retried only as a single file read.
+    read_one(node, key, 0, node.size, offset, length)?
+}
+
+priv fn read_batch(node: Node, keys: Vec<str>, wants: Vec<Entry>, offset: u64, length: u64, measure: bool = false)
+    -> Option<Vec<u8>> needs { Storage, Http, Runtime } fails { Fault } {
+    let batch = fetch_pack(node.repo, wants, measure) catch {
+        e => {
+            if e.code == std.os.EINTR { fail e }
+            // Git hosting policies can reject unadvertised object requests.
+            // Fall back to this file only, and don't retry with every read.
+            pause_blob_wants(node.repo, e.retry_at, measure)?
+            return .None
+        }
+    }
+    let result = batch.blobs[0].slice(offset, offset + length)
+    let buffers = encode_batch(move batch)
+    cache_batch(keys, buffers)?
+    .Some(move result)
+}
+
+// Coalesce concurrent scans only after each caller has reserved its full
+// set of independent object IDs. Followers retain those claims while the
+// leader publishes one verified pack. A failed transfer falls back to the
+// same single-file path used by a lone scanner.
+priv fn gather_batches(node: Node, mut keys: Vec<str>, mut wants: Vec<Entry>, offset: u64, length: u64)
+    -> Option<Vec<u8>> needs { Storage, Http, Runtime } fails { Fault } {
+    let ids: [u8; 10240] = [0; 10240]
+    let sizes: [u64; 257] = [0; 257]
+    sizes[0] = wants.len()
+    for i in 0..wants.len() {
+        sizes[i + 1] = wants[i].size
+        let _ = std.slice.copy_bytes(mut ids[i*40..i*40+40], wants[i].oid)
+    }
+    let slot = Runtime.gather("${node.repo}/${node.commit}", mut ids, mut sizes)
+    if slot == 0 { return blob_hit(node, keys[0], node.size, offset, length)? }
+    defer Runtime.complete(slot)
+    if sizes[0] > TINY_WANTS { fail bad_page() }
+    for i in wants.len()..sizes[0] {
+        let oid = std.bytes.to_str(ids[i*40..i*40+40]) ?? fail bad_page()
+        keys.push("blob/$oid/0")
+        wants.push(Entry { name: "", mode: 0o100400, size: sizes[i+1], oid: move oid })
+    }
+    read_batch(node, keys, wants, offset, length)?
+}

@@ -1,0 +1,66 @@
+#!/bin/sh
+# The release workflow embeds the version and archive checksums before publication.
+set -eu
+
+fail() {
+    printf 'ghfs installer: %s\n' "$*" >&2
+    exit 1
+}
+
+install_ghfs() {
+    version='@VERSION@'
+    system=$(uname -s)
+    machine=$(uname -m)
+    case "$system/$machine" in
+        Linux/x86_64|Linux/amd64)
+            target=x86_64-unknown-linux-gnu
+            expected='@SHA_X86_64_LINUX@' ;;
+        Linux/aarch64|Linux/arm64)
+            target=aarch64-unknown-linux-gnu
+            expected='@SHA_AARCH64_LINUX@' ;;
+        Darwin/arm64|Darwin/aarch64)
+            target=aarch64-apple-darwin
+            expected='@SHA_AARCH64_MACOS@' ;;
+        *) fail "unsupported platform $system $machine. Binaries support x86_64 or arm64 Linux and Apple Silicon macOS." ;;
+    esac
+    case "$expected" in
+        *[!0-9a-f]*) fail "invalid embedded checksum for $target" ;;
+    esac
+    [ "${#expected}" -eq 64 ] || fail "missing checksum for $target"
+    if command -v sha256sum >/dev/null 2>&1; then
+        checksum() { sha256sum; }
+    elif command -v shasum >/dev/null 2>&1; then
+        checksum() { shasum -a 256; }
+    else
+        fail 'install sha256sum or shasum to verify the download'
+    fi
+
+    bin=${GHFS_INSTALL_DIR:-${HOME:?set HOME or GHFS_INSTALL_DIR}/.local/bin}
+    case "$bin" in /*) ;; *) bin=$PWD/$bin ;; esac
+    if [ -e "$bin/ghfs" ] && [ ! -f "$bin/ghfs" ]; then
+        fail "refusing to overwrite a non-file at $bin/ghfs"
+    fi
+    # Stage on the destination filesystem so the final rename is atomic.
+    mkdir -p "$bin"
+    work=$(mktemp -d "$bin/.ghfs-install.XXXXXXXX")
+    trap 'rm -rf "$work"' 0
+    trap 'exit 1' HUP INT TERM
+    archive=$work/ghfs.tar.xz
+    url="https://github.com/rgodha24/ghfs/releases/download/v$version/ghfs-$target.tar.xz"
+    curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+        --output "$archive" "$url" || fail "could not download $url"
+    actual=$(checksum < "$archive") || fail 'could not calculate SHA-256'
+    [ "${actual%% *}" = "$expected" ] || fail "SHA-256 mismatch for $target"
+
+    # Only copy the executable's bytes. Ignore archive permissions and other entries.
+    unset TAR_OPTIONS
+    tar -xJOf "$archive" "ghfs-$target/ghfs" > "$work/ghfs" || fail 'could not extract ghfs with tar and xz'
+    chmod 755 "$work/ghfs"
+    reported=$("$work/ghfs" --version) || fail "cannot run ghfs for $target, check the system libraries"
+    [ "$reported" = "ghfs $version (Blood)" ] || fail "unexpected ghfs version '$reported'"
+    mv -f "$work/ghfs" "$bin/ghfs"
+    printf 'Installed %s at %s/ghfs\n' "$reported" "$bin"
+}
+
+# Keep the entire function definition ahead of any work when piped into sh.
+install_ghfs </dev/null

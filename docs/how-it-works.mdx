@@ -1,14 +1,100 @@
 ---
 title: How it works
-description: Fetching, caching, and mounting.
+description: How a filesystem operation becomes a GitHub request or a local cache hit.
 ---
 
-- **Mounting.** Linux uses FUSE. macOS uses a small NFSv3 server on localhost, mounted with `mount_nfs`. The NFS server only answers requests from your uid (or root).
-- **HEAD.** Resolved with Git protocol-v2 `ls-refs` and cached in memory and on disk. Stale values are served right away and refreshed in the background.
-- **Commits.** Fetched shallow and without blobs (`deepen 1`, `filter blob:none`), so opening a huge repo is cheap.
-- **Files.** Blobs are fetched per directory in explicit-want batches. Listing a directory prefetches its subtree in the background.
-- **Dedup.** Concurrent requests for the same commit or directory share one fetch.
-- **Objects.** HTTPS responses spool to temporary packs. Disk-backed delta decoding writes loose objects into the v3 cache, then removes staging; no git subprocesses, retained packs or repacking. Old v2 data stays unused.
-- **Recovery.** A commit completion marker is written only after its full tree closure validates. Each daemon run revalidates a marked closure on first use; interrupted or corrupt fetches are repaired.
-- **Cache.** File contents live in a content-addressed cache, written once per blob. `ghfs gc` drops contents unused for a week; they're rebuilt from local git objects without the network.
-- **Async.** Everything runs on one tokio runtime, and each filesystem request is its own task, so a slow fetch never blocks other reads.
+## From path to snapshot
+
+The [Blood](https://blood-lang.org/) filesystem core handles both direct commands
+and mounted reads. Linux uses low-level FUSE. macOS uses the system NFS client
+and a loopback NFSv3 server. A mount needs no separate control service. Commands
+and mounts coordinate through one private cache.
+
+A cold default-branch listing normally makes one GitHub Trees request. It returns
+the names, modes, lengths and object IDs needed to answer directory operations.
+Nested traversal can load many directory pages in a second recursive request.
+A direct command already knows its full path and can request a recursive tree
+first. Truncated responses are discarded. Large repositories fall back to smaller
+subtrees and individual directories. For an hour after a truncated root,
+new commits in the same repository also skip the large recursive request.
+
+The Git protocol v2 `ls-refs` command checks expired refs, resolves named branches
+and peels tags. It omits the object type of a tag's target. The first use of
+an unknown tag target or commit ID verifies it with a depth-one, tree-filtered
+Git fetch. A sustained scan of tag attributes can verify up to 16 targets in
+one request. A listing of names alone skips these checks. All file reads use
+the resolved commit. Concurrent callers share work across processes.
+
+## Reading bytes
+
+The raw CDN serves most requests. A large file is divided into aligned 1 MiB
+blocks. A first seek to the end requests only the final block. After three
+consecutive misses the mount can combine up to four blocks in one request.
+A direct command knows how many bytes it needs and can combine blocks after
+the first transfer. ghfs checks the returned range and length. It also
+verifies the Git object ID when it has a complete blob.
+A symlink is fetched by object ID so its stored target text is preserved.
+
+A mounted scan starts with individual reads. After a directory listing, two
+reads can establish a pattern. Direct opens need three. ghfs looks for
+contiguous reads or consistent filename filters. It consults cached ignore
+rules to avoid guessing that the caller wants excluded paths. Ignore rules
+only affect read-ahead. The search tool still decides which files to open.
+
+Ordinary read-ahead starts at 32 small files or 1 MiB. A walk from the edge
+of a short directory can finish up to 96 files within that same byte budget.
+On Linux a recursive scan that has already read part of a smaller directory
+can use the same 96-file window for matching source and header files in a
+wider directory. Workers reading distant sections can download in parallel.
+Sustained reads can grow the window to 64 files or 2 MiB, then 96 files or
+3 MiB. After a complete batch the next folder in the same walk can start
+faster. For tiny files, a sustained walk or several concurrent scans can
+share a Git request for up to 256 files within 1 MiB. Stopping a search early
+can leave some unread files in the cache.
+
+On a slower connection, overlapping random reads in the same repository can
+share one Git request for up to eight files. This only groups files that
+callers have already requested. A failed batch backs off and the current file
+can still be read individually. A plain listing does not start a scan.
+
+## Saving REST requests
+
+Processes using the same cache share one REST slot, two Git slots and four
+raw transfer slots. A running mount reuses open connections. GitHub retry
+and reset times survive restarts. A request already waiting in a queue checks
+the pause before starting.
+
+When the REST budget runs low or drops rapidly, ghfs can request a single
+Git tree without its children or file contents. Recursive directory listings
+can group nearby subtrees in a bounded metadata-only Git request. Git trees
+have no file lengths, so a lookup can issue a raw HEAD request. A direct
+`cat` starting in the first block can learn the total size from the same
+response as the bytes.
+Scans reuse known lengths. A small batch can also learn lengths while
+downloading the selected files, avoiding separate size requests.
+When the REST budget resets, the next lookup that needs an unknown file length
+can get sizes for that entire directory in one request. Ref and file data
+already in the cache can still be read during a pause. See
+[configuration](/configuration) for the reserve and `GHFS_NO_REST`.
+
+## Storage
+
+A private SQLite database holds immutable directory pages, a sorted ref index,
+mutable ref pointers and blocks keyed by Git blob ID and offset. Identical
+content across paths and repositories shares storage. Complete files between
+1 and 64 KiB use compression when it saves at least one eighth. Blocks of
+larger files remain directly seekable. The program stores no Git history,
+working checkout, loose-object tree or persistent pack.
+
+An indexed access order lets ghfs evict older entries automatically. A page
+limit bounds the database, with extra space reserved within the budget for
+a temporary rollback journal. Visibility is transactional. A failed transfer
+never publishes unverified batch contents.
+
+## Platform details
+
+Linux gives each file snapshot its own inode, so memory mappings and open
+descriptors keep reading the same commit. macOS connects only over loopback
+and accepts NFS AUTH_UNIX credentials for the mounting uid or root. A local
+process that connects to the port directly can claim that uid. Consider other
+local users when choosing where to mount private repositories.

@@ -1,0 +1,281 @@
+namespace bloodfs
+
+pub const VERSION: str = "ghfs 0.3.0 (Blood)"
+
+pub fn default_mount() -> str {
+    if std.os.linux() { "/mnt/github" } else { "/tmp/ghfs" }
+}
+
+priv fn home_cache() -> str needs { std.sys.Env } fails { Fault } {
+    if std.sys.Env.var_non_empty("GHFS_CACHE_DIR") is .Some(path) { return path }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(path) {
+        return std.path.join(path, "ghfs")
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? fail invalid("set HOME or GHFS_CACHE_DIR")
+    std.path.join(home, if std.os.macos() { "Library/Caches/ghfs" } else { ".cache/ghfs" })
+}
+
+// Keep fixture or enterprise endpoint data from being reused as public
+// GitHub metadata. Store only endpoint identity, never a user's token.
+priv fn origin_profile(cmd: Command) -> str needs { std.sys.Env } {
+    if cmd.offline || cmd.action == .Cache || cmd.action == .Limit || cmd.action == .Prune {
+        return ""
+    }
+    let api = std.sys.Env.var_non_empty("GHFS_API_URL") ?? ""
+    let raw = std.sys.Env.var_non_empty("GHFS_RAW_URL") ?? ""
+    let git = std.sys.Env.var_non_empty("GHFS_GIT_URL") ?? ""
+    if api.is_empty() && raw.is_empty() && git.is_empty() { return "github" }
+    std.enc.hex_str(std.hash.blake3("$api\0$raw\0$git"))
+}
+
+priv fn init_cache(cmd: Command) -> str needs { std.sys.Env, std.sys.Fs, Storage, Runtime }
+    fails { Fault, std.sys.IoError } {
+    let parent = home_cache()?
+    std.sys.Fs.make_dir_all(parent)?
+    // SQLite refuses symlinks anywhere on the database path. Resolve the
+    // configured parent (including macOS /tmp), never the private v4 leaf.
+    open_cache(std.sys.Fs.resolve(parent)?, cmd)?
+}
+
+priv fn open_cache(parent: str, cmd: Command) -> str needs { std.sys.Env, Storage, Runtime }
+    fails { Fault } {
+    let local = cmd.action == .Cache || cmd.action == .Limit || cmd.action == .Prune || cmd.offline
+    let raw = if local { "0" } else { std.sys.Env.var_non_empty("GHFS_HEAD_TTL") ?? "300" }
+    let no_rest = if local { 0 } else {
+        match std.sys.Env.var_non_empty("GHFS_NO_REST") ?? "0" {
+            "0" => 0,
+            "1" => 1,
+            _ => fail invalid("GHFS_NO_REST must be 0 or 1"),
+        }
+    }
+    let ttl = std.num.parse_u64(raw) catch { _ => fail invalid("GHFS_HEAD_TTL must be seconds") }
+    let root = std.path.join(parent, "v4")
+    let rc = Runtime.init(root, ttl, if cmd.offline { 1 } else { 0 }, if cmd.action == .Mount { 1 } else { 0 }, no_rest)
+    if rc != 0 {
+        let detail = (std.os.Errno { code: rc }).message()
+        let hint = if rc == std.os.EACCES {
+            " Check ownership and make the v4 directory accessible only to its owner."
+        } else { "" }
+        fail Fault { code: rc, message: "cannot open private cache $root. $detail.$hint" }
+    }
+    cache_open(std.path.join(root, "cache.db"), origin_profile(cmd))?
+    root
+}
+
+@derive(std.Json)
+priv struct CacheView {
+    directory: str
+    used_bytes: u64
+    limit_bytes: u64
+    entries: u64
+    retry_at: Map<str, u64>
+    rest_reserve_until: u64
+}
+
+priv fn show_cache(root: str, json: bool) needs { Storage, Runtime, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let info = cache_stats()?
+    let retry = Map.new<str, u64>()
+    let now = Runtime.wall_seconds()
+    let reserve = cache_retry_at("reserve")?
+    let active = if reserve > now { reserve } else { 0 }
+    for endpoint in ["rest", "git", "raw"] {
+        let until = cache_retry_at(endpoint)?
+        if until > now { retry.insert(endpoint.clone(), until) }
+    }
+    if json {
+        let view = CacheView { directory: root.clone(), used_bytes: info.used, limit_bytes: info.limit,
+            entries: info.entries, retry_at: move retry, rest_reserve_until: active }
+        std.sys.Stdio.write_out("${std.json.encode(view)}\n")?
+    } else {
+        std.sys.Stdio.write_out("$root\n${usage_text(info.used)} of ${size_text(info.limit)} used, ${info.entries} cached entries\n")?
+        if active != 0 {
+            std.sys.Stdio.write_out("Reserving GitHub REST requests for other tools. Using Git metadata for ${active - now}s\n")?
+        }
+        for endpoint in retry.keys_view() {
+            let deadline = retry.lookup(endpoint) ?? now
+            std.sys.Stdio.write_out("GitHub $endpoint requests paused for ${deadline - now}s\n")?
+        }
+    }
+}
+
+// Git-only directory listings have no blob lengths. Never issue a
+// per-file request to fill a listing or expose an internal size marker.
+@derive(std.Json)
+priv struct ListingView {
+    name: Option<str>
+    @std.Json(omit_empty: true) name_hex: Option<str> = .None
+    mode: u32
+    size: Option<u64>
+    oid: str
+}
+
+@derive(std.Json)
+priv struct StatView {
+    mode: u32
+    size: u64
+    repo: str
+    commit: str
+    path: Option<str>
+    @std.Json(omit_empty: true) path_hex: Option<str> = .None
+    oid: str
+}
+
+priv fn cat(cmd: Command) needs { Storage, Http, Runtime, std.sys.Stdio } fails { Fault, std.sys.IoError } {
+    let (node, initial) = vfs_open(cmd.path, cmd.offset, cmd.length)?
+    if cmd.length == 0 { return }
+    let pos = std.num.min(cmd.offset, node.size)
+    let end = pos + std.num.min(node.size - pos, cmd.length)
+    if pos < end && pos < initial.len() {
+        let stop = std.num.min(end, initial.len())
+        if !std.sys.Stdio.write_out_or_broken_pipe(initial[pos..stop])? { return }
+        pos = stop
+    }
+    while pos < end {
+        let bytes = vfs_read(node, pos, end - pos)?
+        if bytes.is_empty() { fail Fault { code: std.os.EIO, message: "read ended early" } }
+        if !std.sys.Stdio.write_out_or_broken_pipe(bytes)? { break }
+        pos += bytes.len()
+    }
+}
+
+priv fn list_json(mut out: std.bytes.Bytes, entry: Entry) {
+    let binary = entry.name.starts_with("\0")
+    if !binary && entry.size != UNKNOWN_SIZE {
+        out.push_str(std.json.encode(entry))
+        return
+    }
+    let view = ListingView {
+        name: if binary { .None } else { .Some(entry.name.clone()) },
+        name_hex: if binary { .Some(entry.name[1..entry.name.len()].clone()) } else { .None },
+        mode: entry.mode,
+        size: if entry.size == UNKNOWN_SIZE { .None } else { .Some(entry.size) },
+        oid: entry.oid.clone(),
+    }
+    out.push_str(std.json.encode(view))
+}
+
+priv fn list_plain(mut out: std.bytes.Bytes, name: str) {
+    if name.starts_with("\0") { out.push_bytes(binary_name(name)) }
+    else { out.push_str(name) }
+    out.push_byte('\n')
+}
+
+priv fn list_files(cmd: Command) needs { Storage, Http, Runtime, std.sys.Stdio }
+    fails { Fault, std.sys.IoError } {
+    // Stream real directories from the same compact page the mounts use.
+    // Plain output needs only the name, so skip expanding every Git ID.
+    let (page, entries) = match move vfs_page(cmd.path)? {
+        .Some((_, listing)) => (move listing, Vec.new<Entry>()),
+        .None => (Directory { data: [] }, vfs_list(cmd.path)?),
+    }
+    let packed = !page.data.is_empty()
+    let count = if packed { page.entry_count()? } else { entries.len() }
+    let out = std.bytes.Bytes.new()
+    if cmd.json { out.push_byte('[') }
+    for i in 0..count {
+        if cmd.json && i != 0 { out.push_byte(',') }
+        if packed {
+            let row = row_bytes(page.data, count, i)?
+            if cmd.json { list_json(mut out, entry_from_row(row)?) }
+            else { list_plain(mut out, row_name(row)?) }
+        } else if cmd.json { list_json(mut out, entries[i]) }
+        else { list_plain(mut out, entries[i].name) }
+        if out.len() >= 65536 {
+            if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return }
+            out.clear()
+        }
+    }
+    if cmd.json { out.push_str("]\n") }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn run(cmd: Command) needs { std.os.Libc, Storage, Http, Runtime, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { Fault, std.sys.IoError } {
+    if cmd.action == .Help { std.sys.Stdio.write_out("$HELP\n")?; return }
+    if cmd.action == .Version { std.sys.Stdio.write_out("$VERSION\n")?; return }
+    // A preview or an old cache alone must not initialize a new v4 store.
+    if cmd.action == .PruneAll { prune_all(cmd)?; return }
+    let root = init_cache(cmd)?
+    defer cache_flush()
+    match cmd.action {
+        .Help | .Version | .PruneAll => (),
+        .Mount => {
+            let path = if cmd.path.is_empty() {
+                std.sys.Env.var_non_empty("GHFS_MOUNT_POINT") ?? default_mount()
+            } else { cmd.path.clone() }
+            std.sys.Fs.make_dir_all(path) catch {
+                std.sys.IoError { kind: .Denied, .. } => fail Fault { code: std.os.EACCES,
+                    message: "cannot create $path. Choose a writable directory with 'ghfs mount DIR'." },
+                _ => ?,
+            }
+            std.sys.Stdio.eprintln("ghfs: mounting read-only at $path (Ctrl-C to unmount)")
+            let rc = Runtime.mount(path)
+            Runtime.drain()
+            if rc != 0 {
+                let detail = if rc == std.os.ENOTEMPTY { "Choose an empty directory." }
+                    else if rc == std.os.EBUSY { "The mount point is already in use." }
+                    else { (std.os.Errno { code: rc }).message() }
+                fail Fault { code: rc, message: "cannot mount at $path. $detail" }
+            }
+        },
+        .List => list_files(cmd)?,
+        .Stat => {
+            let node = vfs_stat(cmd.path)?
+            if cmd.json {
+                let binary = node.path.contains("\0")
+                let hex: Option<str> = if binary { .Some(std.enc.hex_str(file_path_bytes(node.path).view_of())) }
+                    else { .None }
+                let view = StatView { mode: node.mode, size: node.size, repo: move node.repo,
+                    commit: move node.commit, path: if binary { .None } else { .Some(move node.path) },
+                    path_hex: move hex, oid: move node.oid }
+                std.sys.Stdio.write_out("${std.json.encode(view)}\n")?
+            } else {
+                let kind = if node.mode == DIR_MODE { "directory" }
+                    else if node.mode == LINK_MODE { "symlink" }
+                    else if node.mode == 0o100500 { "executable" }
+                    else { "file" }
+                std.sys.Stdio.write_out("$kind  ${node.size} bytes  ${node.oid}\n")?
+            }
+        },
+        .Cat => cat(cmd)?,
+        .Refresh => std.sys.Stdio.write_out("${vfs_refresh(cmd.path)?}\n")?,
+        .Cache => show_cache(root, cmd.json)?,
+        .Limit => { cache_limit(cmd.limit)?; show_cache(root, cmd.json)? },
+        .Prune => { cache_prune()?; show_cache(root, cmd.json)? },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { Runtime, Storage, Http, std.os.Libc } {
+        let mount = std.sys.Env.var_non_empty("GHFS_MOUNT_POINT") ?? default_mount()
+        let cmd = parse_args(file_args(), mount) catch {
+            e => {
+                std.sys.Stdio.eprintln("ghfs: ${e.message}\nRun 'ghfs --help' for usage.")
+                return 2
+            },
+        }
+        try {
+            run(cmd)?
+            0
+        } catch {
+            Fault { message, .. } => {
+                let prefix = if cmd.path.is_empty() || cmd.action == .Mount { "" }
+                    else if cmd.path.contains("\0") { "${file_path_bytes(cmd.path).into_str_lossy()}: " }
+                    else { "${cmd.path}: " }
+                std.sys.Stdio.eprintln("ghfs: $prefix$message")
+                1
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("ghfs: $path: ${kind.message()}")
+                1
+            },
+        }
+    }
+}
+
+test "platform defaults keep the installed ghfs namespace" {
+    if std.os.linux() { assert default_mount() == "/mnt/github" }
+    else { assert default_mount() == "/tmp/ghfs" }
+    assert HELP.contains("/mnt/github")
+    assert HELP.contains("cache limit")
+}

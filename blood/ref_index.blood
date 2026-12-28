@@ -1,0 +1,262 @@
+/// One atomically replaceable catalog per repo. GRF3 adds a content fingerprint
+/// after the GRF2 observation time and row count. The index still points into
+/// sorted rows of (20-byte object ID, full ref name).
+/// Adjacent offsets delimit each row. The last offset is the total size.
+namespace bloodfs
+
+priv const MAX_REF_NAME: u64 = 65_520 // upper bound on one Git pkt-line
+
+priv struct RefList {
+    at: u64
+    names: Map<str, str>
+    generation: Vec<u8> = []
+}
+
+pub fn catalog_save(repo: str, at: u64, names: Map<str, str>) needs { Storage } fails { Fault } {
+    let _ = catalog_write(repo, at, names)?
+}
+
+// Return the generation of the bytes we encoded. The cache may decline a
+// write under pressure, so a later lookup need not describe these names.
+priv fn catalog_write(repo: str, at: u64, names: Map<str, str>) -> Vec<u8>
+    needs { Storage } fails { Fault } {
+    let key = "refs/$repo"
+    let total = 28 + 24 * names.len()
+    for name in names.keys_view() {
+        if name.is_empty() || name.len() > MAX_REF_NAME || total + name.len() > MAX_ITEM_BYTES {
+            // A previous, smaller list is no longer authoritative.
+            cache_remove(key)?
+            return []
+        }
+        total += name.len()
+    }
+    let sorted = names.keys()
+    sorted.sort_by { a, b => std.bytes.cmp(a, b) }
+    let data = std.bytes.Bytes.with_capacity(total)
+    data.push_str("GRF3")
+    data.push_u64_le(at)
+    data.push_u32_le(sorted.len().to_u32())
+    data.push_u64_le(0)
+    for _ in 0..=sorted.len() { data.push_u32_le(0) }
+    for i in 0..sorted.len() {
+        let name = sorted[i]
+        let bad = Fault { code: std.os.EIO, message: "invalid Git ref object ID" }
+        let oid = names.lookup(name) ?? fail bad
+        if oid.len() != 40 || !std.enc.is_lower_hex(oid) { fail bad }
+        data.put_u32_le(24 + i * 4, data.len().to_u32())
+        let _ = data.push_hex_decoded(oid) catch { std.Malformed { .. } => fail bad }
+        data.push_str(name)
+    }
+    data.put_u32_le(24 + sorted.len() * 4, data.len().to_u32())
+    // An individual ref refresh can replace a row at the same timestamp.
+    // A continuation only has to read this fixed header to detect a change.
+    let digest = std.hash.xxh64(data.view_of()[24..data.len()], 0)
+    data.put_u64_le(16, digest)
+    cache_put(key, data.view_of())?
+    std.slice.to_vec(data.view_of()[0..24])
+}
+
+priv fn ref_header(header: [u8], size: u64) -> Option<(u64, u64, u64)> {
+    // GRF1 collapsed equal branch and tag names. Treat that catalog as a
+    // miss, never as evidence that a particular qualified ref is absent.
+    if header.len < 20 { return .None }
+    let index: u64 = if std.bytes.eq(header[0..4], "GRF3") { 24 }
+        else if std.bytes.eq(header[0..4], "GRF2") { 16 } else { return .None }
+    if header.len < index + 4 { return .None }
+    let at = std.bytes.load_u64_le(header, 4)
+    let count = std.bytes.load_u32_le(header, 12).to_u64()
+    if index + 4 + 25 * count > size || std.bytes.load_u32_le(header, index).to_u64() != index + 4 + 4 * count {
+        return .None
+    }
+    .Some((at, count, index))
+}
+
+priv fn ref_bounds(pair: [u8], first: u64, size: u64) -> Option<(u64, u64)> {
+    let start = std.bytes.load_u32_le(pair, 0).to_u64()
+    let end = std.bytes.load_u32_le(pair, 4).to_u64()
+    if start < first || end > size || end <= start + 20 || end > start + 20 + MAX_REF_NAME {
+        return .None
+    }
+    .Some((start, end))
+}
+
+/// A missing or incompatible catalog is not a negative ref result. Only an
+/// authoritative list produces Some((timestamp, "")) for a missing name.
+pub fn catalog_lookup(repo: str, name: str, fallback: str = "") -> Option<(u64, str)>
+    needs { Storage } fails { Fault } {
+    let .Some((at, oid, _, _)) = catalog_target(repo, name, fallback)? else { return .None }
+    .Some((at, move oid))
+}
+
+// Open one indexed payload. Caller holds the storage lock through all reads.
+priv fn locked_catalog(repo: str) -> Option<(u64, u64, u64, u64)> needs { Storage } fails { Fault } {
+    let .Some(size) = locked_payload("refs/$repo")? else { return .None }
+    if size < 20 { return .None }
+    let header: [u8; 28] = [0; 28]
+    require_db(Storage.read(0, mut header[0..std.num.min(28, size)]))?
+    let .Some((at, count, index)) = ref_header(header, size) else { return .None }
+    let last: [u8; 4] = [0; 4]
+    require_db(Storage.read(index + count * 4, mut last))?
+    if std.bytes.load_u32_le(last, 0).to_u64() != size { return .None }
+    .Some((at, count, size, index))
+}
+
+/// Include the sorted row and whether the fallback supplied the target.
+priv fn catalog_target(repo: str, name: str, fallback: str = "") -> Option<(u64, str, bool, u64)>
+    needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some((at, count, size, index)) = locked_catalog(repo)? else { return .None }
+    // A branch and its same-named tag must come from one generation.
+    let (primary, row) = seek_ref(name, count, size, index)? ?? return .None
+    if primary.is_empty() && !fallback.is_empty() {
+        let (tag, pos) = seek_ref(fallback, count, size, index)? ?? return .None
+        return .Some((at, move tag, true, pos))
+    }
+    .Some((at, move primary, false, row))
+}
+
+priv fn seek_ref(name: str, count: u64, size: u64, index: u64) -> Option<(str, u64)> needs { Storage } fails { Fault } {
+    // A prefix one byte longer than the query suffices for lexical comparison.
+    let buf: Vec<u8> = Vec.filled(std.num.min(name.len() + 1, MAX_REF_NAME), 0)
+    let pair: [u8; 8] = [0; 8]
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        require_db(Storage.read(index + mid * 4, mut pair))?
+        let .Some((start, end)) = ref_bounds(pair, index + 4 + count * 4, size) else { return .None }
+        let n = std.num.min(end - start - 20, buf.len())
+        require_db(Storage.read(start + 20, mut buf.slice_mut(0, n)))?
+        match std.bytes.cmp(buf[0..n], name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => {
+                let oid: [u8; 20] = [0; 20]
+                require_db(Storage.read(start, mut oid))?
+                return .Some((std.enc.hex_str(oid), mid))
+            },
+        }
+    }
+    .Some(("", count))
+}
+
+// A directory scan only needs the binary IDs and the refs/tags/ prefix.
+// Stop at the branch boundary without loading the rest of a large catalog.
+priv fn adjacent_tags(repo: str, row: u64, forward: bool, limit: u64) -> Vec<str>
+    needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some((_, count, size, index)) = locked_catalog(repo)? else { return [] }
+    if row >= count { return [] }
+    let n = std.num.min(limit, if forward { count - row } else { row + 1 })
+    let ids: Vec<str> = []
+    let pair: [u8; 8] = [0; 8]
+    let prefix: [u8; 30] = [0; 30]
+    for i in 0..n {
+        let pos = if forward { row + i } else { row - i }
+        require_db(Storage.read(index + pos * 4, mut pair))?
+        let .Some((start, end)) = ref_bounds(pair, index + 4 + count * 4, size) else { return [] }
+        if end - start <= 30 { break }
+        require_db(Storage.read(start, mut prefix))?
+        if !std.bytes.eq(prefix[20..30], "refs/tags/") { break }
+        ids.push(std.enc.hex_str(prefix[0..20]))
+    }
+    ids
+}
+
+/// Enumeration needs the set of names for branch/tag disambiguation. Only
+/// catalog edits need to allocate a hexadecimal target for every name.
+priv fn catalog_read(repo: str, names_only: bool = false) -> Option<RefList>
+    needs { Storage } fails { Fault } {
+    let .Some(data) = cache_get("refs/$repo")? else { return .None }
+    let size = data.len()
+    let .Some((at, count, index)) = ref_header(data, size) else { return .None }
+    if std.bytes.load_u32_le(data, index + count * 4).to_u64() != size { return .None }
+    let names = Map.with_capacity<str, str>(count)
+    let previous: u64 = 0
+    for i in 0..count {
+        let pos = index + 4 * i
+        let .Some((start, end)) = ref_bounds(data[pos..pos+8], index + 4 + 4 * count, size) else { return .None }
+        let name = std.text.from_utf8_slice(data[start+20..end]) catch { std.Malformed { .. } => return .None }
+        if i > 0 && !(std.bytes.cmp(data[previous..start], name) is .Less) { return .None }
+        previous = start + 20
+        names.insert(move name, if names_only { "" } else { std.enc.hex_str(data[start..start+20]) })
+    }
+    let generation = if index == 24 { std.slice.to_vec(data[0..24]) } else { [] }
+    .Some(RefList { at, names: move names, generation: move generation })
+}
+
+test "ref catalog has exact lookups, negative hits and atomic replacements" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-catalog-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "cache.db")
+        cache_open(path)?
+        let repo = "org/repo"
+        let a = "0000000000000000000000000000000000000001"
+        let b = "1111111111111111111111111111111111111111"
+        let names = Map.new<str, str>()
+        assert catalog_lookup(repo, "main")? is .None
+        catalog_save(repo, 9, names)?
+        assert catalog_lookup(repo, "main")? == .Some((9, ""))
+        names.insert("main", a.clone())
+        names.insert("main-x", b.clone())
+        names.insert("feature/λ%2F", b.clone())
+        names.insert("z", a.clone())
+        catalog_save(repo, 10, names)?
+        cache_open(path)?
+        assert catalog_lookup(repo, "main")? == .Some((10, a.clone()))
+        assert catalog_lookup(repo, "main-x")? == .Some((10, b.clone()))
+        assert catalog_lookup(repo, "main", "main-x")? == .Some((10, a.clone()))
+        assert catalog_lookup(repo, "missing", "main-x")? == .Some((10, b.clone()))
+        assert catalog_lookup(repo, "mai", "main-")? == .Some((10, ""))
+        assert catalog_lookup(repo, "feature/λ%2F")? == .Some((10, b.clone()))
+        assert catalog_lookup(repo, "z")? == .Some((10, a.clone()))
+        for name in ["", "feature", "mai", "main-", "main-xx", "zz"] {
+            assert catalog_lookup(repo, name)? == .Some((10, ""))
+        }
+        assert catalog_lookup("elsewhere/repo", "main")? is .None
+        let .Some(copy) = catalog_read(repo)? else { assert false; return }
+        assert copy.at == 10 && copy.names.len() == names.len() && copy.generation.len() == 24
+        for name in names.keys_view() { assert names.lookup(name) == copy.names.lookup(name) }
+        names.insert("main", "invalid")
+        assert (try catalog_save(repo, 11, names)).is_err()
+        assert catalog_lookup(repo, "main")? == .Some((10, a.clone()))
+        names.insert("main", b.clone())
+        catalog_save(repo, 12, names)?
+        assert catalog_lookup(repo, "main")? == .Some((12, b.clone()))
+        assert cache_stats()?.entries == 1
+        let .Some(bytes) = cache_get("refs/$repo")? else { assert false; return }
+        bytes[3] = '1'
+        cache_put("refs/$repo", bytes)?
+        assert catalog_read(repo)? is .None && catalog_lookup(repo, "refs/tags/main")? is .None
+        bytes[3] = '3'
+        bytes[24] = 0
+        cache_put("refs/$repo", bytes)?
+        assert catalog_read(repo)? is .None && catalog_lookup(repo, "main")? is .None
+        cache_put("refs/$repo", "legacy JSON data")?
+        assert catalog_read(repo)? is .None && catalog_lookup(repo, "main")? is .None
+        // GRF2 had full names but no fingerprint. It remains usable offline.
+        let legacy = std.bytes.Bytes.new()
+        legacy.push_str("GRF2")
+        legacy.push_u64_le(8)
+        legacy.push_u32_le(1)
+        legacy.push_u32_le(24)
+        legacy.push_u32_le(59)
+        let _ = legacy.push_hex_decoded(a)?
+        legacy.push_str("refs/heads/main")
+        cache_put("refs/$repo", legacy)?
+        assert catalog_lookup(repo, "refs/heads/main")? == .Some((8, a.clone()))
+        let .Some(old) = catalog_read(repo)? else { assert false; return }
+        assert old.generation.is_empty() && old.names.lookup("refs/heads/main") == .Some(a.clone())
+
+        // An uncached first page must still carry its own generation.
+        cache_limit(65_536)?
+        for i in 0..2048u64 { names.insert("refs/heads/$i", a.clone()) }
+        let uncached = catalog_write(repo, 10, names)?
+        assert catalog_read(repo)? is .None && uncached.len() == 24
+        assert std.bytes.load_u32_le(uncached, 12).to_u64() == names.len()
+        assert !std.bytes.eq(uncached, copy.generation)
+    }
+}

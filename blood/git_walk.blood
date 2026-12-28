@@ -1,0 +1,81 @@
+/// A Git-only recursive walk can request several directory trees without
+/// downloading any file contents. Individual lookups stay shallow.
+namespace bloodfs
+
+// Require the entire graph reached from the exact tree IDs we requested.
+// Reject omitted children and unrelated objects before publishing any page.
+// Shared subtrees are indexed once, independent of wire and delta order.
+priv fn subtree_pages(repo: str, roots: Vec<str>, pack: [u8]) -> PageSet fails { Fault } {
+    let objects = unpack_objects(pack, .Subtrees)?
+    let index = Map.with_capacity<str, u64>(objects.len())
+    for i in 0..objects.len() { index.insert(objects[i].oid.clone(), i) }
+    let queue = Vec.with_capacity<u64>(objects.len())
+    let seen = Vec.filled<bool>(objects.len(), false)
+    for oid in roots {
+        let i = index.lookup(oid) ?? fail bad_pack()
+        if !seen[i] { seen[i] = true; queue.push(i) }
+    }
+    let pages = PageSet {}
+    while !queue.is_empty() {
+        let i = queue.pop() ?? fail bad_pack()
+        let group = git_entries(objects[i].bytes)?
+        for entry in group {
+            if entry.mode != DIR_MODE { continue }
+            let j = index.lookup(entry.oid) ?? fail bad_pack()
+            if !seen[j] { seen[j] = true; queue.push(j) }
+        }
+        pages.keys.push(page_key(repo, objects[i].oid))
+        let page = directory(move group)?
+        pages.pages.push(move page.data)
+    }
+    if pages.keys.len() != objects.len() { fail bad_pack() }
+    pages
+}
+
+priv fn git_subtrees(repo: str, roots: Vec<str>) -> PageSet needs { Storage, Http, Runtime } fails { Fault } {
+    if roots.is_empty() || roots.len() > 16 { fail bad_pack() }
+    let post = "0012command=fetch\n0001"
+    for oid in roots {
+        if !object_id(oid) { fail bad_pack() }
+        post.push("0032want $oid\n")
+    }
+    post.push("0015filter blob:none\n000eofs-delta\n0010no-progress\n0009done\n0000")
+    let wire = upload_pack(repo, post, PACK_WIRE)?
+    let pack = unframe_pack(wire)?
+    subtree_pages(repo, roots, pack)?
+}
+
+// Coalesce concurrent walks of the same parent and reserve the same stripes
+// as individual directory fetches. The parent listing already provides all
+// IDs. Never look up another directory to make a prediction.
+priv fn git_walk(node: Node, wanted: str) -> Option<Directory> needs { Storage, Http, Runtime } fails { Fault } {
+    let parent = if node.parent == node.commit { root_key(node.repo, node.parent) }
+        else { page_key(node.repo, node.parent) }
+    let held: Vec<i32> = [acquire("walk/$parent")?]
+    defer release_group(held)
+    if !claim(wanted, mut held)? { return .None }
+    if cached_page(wanted)? is .Some(hit) { return .Some(move hit) }
+    if cached_ref("absent/$wanted")? is .Some(miss) && fresh(miss.at, 15) { fail missing() }
+    let disabled = "walk-disabled/${node.repo}"
+    if cache_read(disabled, 0, 32)? is .Some(stamp) &&
+        fresh(std.json.decode_bytes<u64>(stamp) ?? 0, 60) { return .None }
+    let roots: Vec<str> = [node.oid.clone()]
+    let start = node.ordinal - std.num.min(node.ordinal, 8)
+    if cached_children(parent, start, 16)? is .Some(rows) {
+        for entry in rows {
+            if entry.mode != DIR_MODE || (try roots.index_of(entry.oid)).is_ok() { continue }
+            let key = page_key(node.repo, entry.oid)
+            if claim(key, mut held)? && cached_directory_count(key)? is .None { roots.push(entry.oid.clone()) }
+        }
+    }
+    let pages = git_subtrees(node.repo, roots) catch {
+        e => {
+            if e.code != std.os.EIO && e.code != std.os.EFBIG && e.code != std.os.ENOENT { fail e }
+            // A rejected filter or an oversized subtree must not repeat for
+            // every sibling. Fall back to the requested single directory.
+            cache_put(disabled, "${Runtime.wall_seconds()}")?
+            return .None
+        }
+    }
+    .Some(save_trees(move pages, wanted, true)?)
+}

@@ -1,0 +1,71 @@
+/// Small POSIX services shared by both mounts and direct commands.
+namespace bloodfs
+
+// Newest first. The low bit of same_reader refers to the latest position.
+@repr(C)
+priv struct FileHistory {
+    count: u64
+    same_reader: u64
+    listed_ms: u64
+    width: u64
+    window: u64
+    suffix: u64
+    prior_ms: u64
+    prior_count: u64
+    prior_suffix: u64
+    repeated: u64
+    listing: u64 = 0
+    prior_step: i32
+    step: i32
+    parallel: i32 = 0
+    sibling: i32 = 0
+}
+
+pub shareable extern service Runtime {
+    fn init(directory: [u8], ttl: u64, offline: i32, mounted: i32, no_rest: i32) -> i32 = "ghfs_init"
+    fn wall_seconds() -> u64 = "ghfs_now"
+    fn ttl() -> u64 = "ghfs_ttl"
+    fn offline() -> i32 = "ghfs_offline"
+    fn no_rest() -> i32 = "ghfs_no_rest"
+    fn mounted() -> i32 = "ghfs_mounted"
+    fn collect(repo: [u8], oid: [u8], size: u64, mut ids: [u8], mut sizes: [u64]) -> i32 = "ghfs_collect"
+    fn complete(slot: i32) = "ghfs_complete"
+    fn gather(repo: [u8], mut ids: [u8], mut sizes: [u64]) -> i32 = "ghfs_gather"
+    fn break_scan() = "ghfs_break_scan"
+    fn observe(tree: [u8], start: u64, end: u64, mut history: [u64]) -> i32 = "ghfs_observe"
+    priv fn file_position(tree: [u8], snapshot: u64, pos: u64, mut recent: [u64], mut root: [u8]) -> FileHistory = "ghfs_file_position"
+    priv fn file_batch(tree: [u8], snapshot: u64, listing: u64, first: u64, last: u64, distances: [u8], suffix: u64, complete: i32) = "ghfs_file_batch"
+    fn matching_filter(tree: [u8], snapshot: u64, suffix: u64, step: i32, mut root: [u8]) -> i32 = "ghfs_matching_filter"
+    fn wide_walk(tree: [u8], snapshot: u64, listing: u64) -> i32 = "ghfs_wide_walk"
+    fn was_listed(tree: [u8], snapshot: u64) -> i32 = "ghfs_was_listed"
+    fn leaf_visit(tree: [u8], snapshot: u64, suffix: u64, name: u64, prefix: u64, mut root: [u8]) -> i32 = "ghfs_leaf_visit"
+    fn mark_listed(tree: [u8], parent: [u8], snapshot: u64, width: u64, ordinal: u64) = "ghfs_mark_listed"
+    fn acquire(key: [u8]) -> i32 = "ghfs_acquire"
+    fn try_acquire(key: [u8], held: [i32]) -> i32 = "ghfs_try_acquire"
+    fn release(slot: i32) = "ghfs_release"
+    fn probe_error(owner: [u8], code: i32) -> i32 = "ghfs_probe_error"
+    fn probe_step(step: i32, owner: [u8]) -> i32 = "ghfs_probe_step"
+    fn enqueue(repo: [u8], selector: [u8], probe: i32) -> i32 = "ghfs_enqueue"
+    fn drain() = "ghfs_drain"
+    fn mount(path: [u8]) -> i32 = "ghfs_mount"
+}
+
+pub fn acquire(key: str) -> i32 needs { Runtime } fails { Fault } {
+    let slot = Runtime.acquire(key)
+    if slot < 0 { fail Fault { code: -slot, message: "cannot lock cache entry" } }
+    slot
+}
+
+// Only a single-key read may wait. A group reuses stripes it owns and
+// leaves other readers' work alone, even when the other reader is a CLI.
+priv fn claim(key: str, mut held: Vec<i32>) -> bool needs { Runtime } fails { Fault } {
+    let slot = Runtime.try_acquire(key, held.view_of())
+    if slot == -std.os.EBUSY { return false }
+    if slot < 0 { fail Fault { code: -slot, message: "cannot lock cache entry" } }
+    if slot > 0 { held.push(slot - 1) }
+    true
+}
+
+priv fn release_group(held: Vec<i32>) needs { Runtime } {
+    for slot in held { Runtime.release(slot) }
+}

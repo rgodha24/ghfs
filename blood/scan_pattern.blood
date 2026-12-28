@@ -1,0 +1,238 @@
+/// Pure scan detection. Positions identify real reads of a sorted directory.
+/// A proposed filename filter must explain all the intervening directory rows.
+namespace bloodfs
+
+priv fn tag_step(a: u64, b: u64, c: u64, elapsed_ms: u64) -> i32 {
+    if elapsed_ms > 2000 { return 0 }
+    if a == b && c == b + 1 { return 1 }
+    if a == b && b == c + 1 { return -1 }
+    if a < b && b < c && b - a <= 4 && c - b <= 4 { return 1 }
+    if a > b && b > c && a - b <= 4 && b - c <= 4 { return -1 }
+    0
+}
+
+// Ramp up after a completed group. On long directories the intermediate
+// window keeps short searches from downloading the next 96 files. When
+// the entire tail fits in a final batch, avoid an extra round trip.
+priv fn scan_window(limit: u64, previous: u64, remaining: u64) -> (u64, u64) {
+    if limit < 8_388_608 { return (0, 0) }
+    // Eight simultaneous scans should fit in half of the data budget
+    // even when the rollback journal reserves half of a small cache.
+    let share = limit / 32
+    if previous < 16 || limit < 33_554_432 { return (32, std.num.min(share, PACK_BYTES)) }
+    if previous < 64 && remaining > PACK_WANTS { return (64, std.num.min(share, 2 * PACK_BYTES)) }
+    (PACK_WANTS, std.num.min(share, BATCH_BYTES))
+}
+
+// Git-only listings have no sizes. Parallel readers can consume disjoint
+// parts of a pack without crossing the same boundary in order. A full
+// eight-read history shared by several tasks permits the middle step.
+priv fn measurement_window(history: FileHistory, limit: u64) -> u64 {
+    if history.window >= 16 { return UNSIZED_WANTS }
+    if history.window >= 8 || (history.count == 8 && history.width > 16 && history.parallel != 0 &&
+        history.same_reader != (1u64 << history.count) - 1 && limit >= 33_554_432) { return 16 }
+    8
+}
+
+// A suffix starts with its dot. Dotfiles and empty extensions don't qualify.
+priv fn file_suffix(name: str) -> str {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return "" }
+    if dot == 0 || dot + 1 == name.len() || name.byte(dot - 1) == '/' { return "" }
+    if std.bytes.rfind_byte(name, '/') is .Some(slash) && slash > dot { return "" }
+    name[dot..name.len()].clone()
+}
+
+priv fn suffix_key(suffix: str) -> u64 {
+    if suffix.is_empty() { 0 } else { std.hash.xxh64(suffix, 0) | 1 }
+}
+
+priv fn scannable(entry: Entry) -> bool {
+    entry.mode != DIR_MODE && entry.mode != LINK_MODE && entry.size > 0 &&
+        (entry.size <= SMALL_FILE || entry.size == UNKNOWN_SIZE)
+}
+
+priv struct ScanFilter {
+    suffix: str = ""
+    alternate: str = ""
+    stem: bool = false
+}
+
+priv fn matches_filter(filter: ScanFilter, name: str) -> bool {
+    if !filter.stem {
+        return filter.suffix.is_empty() || name.ends_with(filter.suffix) ||
+            (!filter.alternate.is_empty() && name.ends_with(filter.alternate))
+    }
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return false }
+    // The dot is a UTF-8 boundary. Counting backwards by a different
+    // filename's byte length can cut through a multibyte character.
+    dot > filter.suffix.len() && dot + 1 < name.len() && name[0..dot].ends_with(filter.suffix)
+}
+
+// Many language filters cover a source suffix and a related variant
+// (.ts and .tsx, .py and .pyi) or its header (.c and .h, .cpp and .hpp).
+priv fn related_suffixes(a: str, b: str) -> bool {
+    if a.len() < 2 || b.len() < 2 || a == b { return false }
+    if a.starts_with(b) || b.starts_with(a) { return true }
+    // A shared final letter alone would pair unrelated languages such
+    // as .rs and .ts and split a broad search into many small packs.
+    if a.len() != b.len() { return false }
+    let x = a.byte(1)
+    let y = b.byte(1)
+    let header = (x == 'c' && y == 'h') || (x == 'h' && y == 'c')
+    let script = (x == 'j' && y == 't') || (x == 't' && y == 'j')
+    (header || (script && a.len() >= 3 && a.byte(2) == 's')) && std.bytes.eq(a[2..a.len()], b[2..b.len()])
+}
+
+// A final word such as "_test", "-spec" or ".generated" can identify a
+// narrower set of files than the extension, including across languages.
+priv fn stem_suffix(name: str) -> str {
+    let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return "" }
+    let start = dot
+    while start > 1 {
+        start -= 1
+        let b = name.byte(start)
+        if b == '_' || b == '-' || b == '.' {
+            if dot - start < 3 { return "" }
+            return name[start..dot].clone()
+        }
+    }
+    ""
+}
+
+// Check that the caller read every eligible match between the endpoints.
+// Equal strides alone say nothing about the next file.
+priv fn explains(filter: ScanFilter, rows: Vec<Entry>, middle: u64) -> bool {
+    let last = rows.len() - 1
+    for i in 0..rows.len() {
+        if !scannable(rows[i]) { continue }
+        if matches_filter(filter, rows[i].name) != (i == 0 || i == middle || i == last) { return false }
+    }
+    true
+}
+
+priv fn scan_filter(rows: Vec<Entry>, middle: u64, history: FileHistory) -> Option<ScanFilter> {
+    if rows.len() < 2 || middle >= rows.len() { return .None }
+    let last = rows.len() - 1
+    let hidden = rows[0].name.starts_with(".")
+    if rows[last].name.starts_with(".") != hidden || rows[middle].name.starts_with(".") != hidden {
+        return .None
+    }
+    let extension = file_suffix(rows[0].name)
+    let all = ScanFilter {}
+    let dense = explains(all, rows, middle)
+    // A narrower explanation wins, including when two adjacent matches
+    // happen to have the same extension as many unrelated files.
+    let token = stem_suffix(rows[0].name)
+    if !token.is_empty() && (dense || (middle != 0 && middle + 1 != rows.len())) {
+        let specific = ScanFilter { suffix: "$token$extension" }
+        if explains(specific, rows, middle) { return .Some(move specific) }
+        let mixed = ScanFilter { suffix: move token, stem: true }
+        if explains(mixed, rows, middle) { return .Some(move mixed) }
+    }
+    if !extension.is_empty() && (!dense || history.suffix != 0 || history.window == 0) {
+        let filter = ScanFilter { suffix: move extension }
+        if explains(filter, rows, middle) { return .Some(move filter) }
+        // Type filters can include related extensions, such as .ts and .tsx.
+        // Require all intervening matches of both suffixes to have been read.
+        let other = file_suffix(rows[last].name)
+        if other == filter.suffix { other = file_suffix(rows[middle].name) }
+        // Three matching reads with gaps can also establish two explicit globs.
+        if related_suffixes(filter.suffix, other) || (!dense && !other.is_empty() && middle != 0 && middle != last) {
+            filter.alternate = move other
+            if explains(filter, rows, middle) { return .Some(move filter) }
+        } else if history.width > 8 && !other.is_empty() && (middle == 0 || middle == last) &&
+            std.bytes.eq(rows[0].name[0..rows[0].name.len()-filter.suffix.len()],
+                rows[last].name[0..rows[last].name.len()-other.len()]) {
+            // Reading a pair such as Cargo.lock and Cargo.toml alone
+            // does not imply interest in unrelated names.
+            return .None
+        }
+    }
+    if dense { return .Some(move all) }
+    .None
+}
+
+// Each ripgrep thread can be walking a different stretch of one directory.
+// Use its two most recent positions, falling back to the directory stream
+// when no caller identity is available. A recent listing permits a pair.
+priv fn file_run(history: FileHistory, recent: [u64], pos: u64) -> (i32, u64, u64) {
+    // Carry over a single fully consumed window within one recursive walk.
+    if history.prior_count >= 2 && history.prior_ms <= 250 {
+        return (history.prior_step, pos, pos)
+    }
+    if history.count == 0 { return (0, pos, pos) }
+    // At a busy window boundary a late read behind another worker can
+    // look like a reversal. Continue in the established direction only.
+    if history.step != 0 && history.width > PACK_WANTS && history.listed_ms <= 2000 &&
+        history.same_reader != (1u64 << history.count) - 1 { return (history.step, pos, pos) }
+    let a = recent[0]
+    let b = a
+    let found: u64 = 0
+    let mask = history.same_reader
+    for i in 0..history.count {
+        let mine = mask & 1 != 0
+        mask >>= 1
+        if !mine { continue }
+        a = recent[i]
+        if found == 1 { found += 1; break }
+        b = a
+        found += 1
+    }
+    if history.listed_ms <= 2000 {
+        // A thread pool can split a single stream. Two peers may arrive in
+        // either order, so only trust a pair from the edge. In the middle
+        // require a cluster behind the reader and no peer out in front.
+        // With no task ID (NFS), use the closest observed pair.
+        if found == 0 || (b != pos + 1 && b + 1 != pos) {
+            let nearest = b
+            let lower: u64 = 0
+            let upper: u64 = 0
+            for i in 0..history.count {
+                let candidate = recent[i]
+                let gap = std.num.max(pos, candidate) - std.num.min(pos, candidate)
+                if gap < std.num.max(pos, nearest) - std.num.min(pos, nearest) { nearest = candidate }
+                if gap <= 8 && candidate < pos { lower += 1 }
+                if gap <= 8 && candidate > pos { upper += 1 }
+            }
+            let edge = nearest == 0 || nearest + 1 == history.width
+            let front = (lower >= 3 && upper == 0 && recent[0] > recent[history.count-1]) ||
+                (upper >= 3 && lower == 0 && recent[0] < recent[history.count-1])
+            let adjacent = nearest == pos + 1 || nearest + 1 == pos
+            let agrees = found != 0 && ((b < pos && nearest < pos) || (b > pos && nearest > pos))
+            if history.width == 0 || edge || (adjacent && (front || agrees)) {
+                if found == 0 || adjacent { a = nearest; b = nearest }
+            } else if found == 0 {
+                return (0, nearest, nearest)
+            }
+        }
+        if (b < pos && a > b) || (b > pos && a < b) { a = b }
+    } else if found < 2 {
+        if history.count < 2 { return (0, a, b) }
+        a = recent[1]
+        b = recent[0]
+    }
+    if a <= b && b < pos && pos - a < PACK_WANTS { return (1, a, b) }
+    if a >= b && b > pos && a - pos < PACK_WANTS { return (-1, a, b) }
+    (0, a, b)
+}
+
+test "scan growth requires sustained demand and enough quota" {
+    assert scan_window(8_388_607, 32, 500) == (0, 0)
+    assert scan_window(8_388_608, 32, 500) == (32, 262_144)
+    assert scan_window(33_554_432, 64, 500) == (96, 1_048_576)
+    assert scan_window(DEFAULT_MAX_BYTES, 0, 100) == (32, 1_048_576)
+    assert scan_window(DEFAULT_MAX_BYTES, 16, 94) == (96, 3_145_728)
+    assert scan_window(DEFAULT_MAX_BYTES, 32, 500) == (64, 2_097_152)
+    assert scan_window(DEFAULT_MAX_BYTES, 64, 500) == (96, 3_145_728)
+}
+
+test "tag scans require a short run with a consistent direction" {
+    assert tag_step(4, 4, 5, 100) == 1
+    assert tag_step(5, 5, 4, 100) == -1
+    assert tag_step(0, 1, 2, 100) == 1
+    assert tag_step(5, 3, 1, 20) == -1
+    assert tag_step(0, 1, 2, 2001) == 0
+    assert tag_step(0, 1, 1, 0) == 0
+    assert tag_step(0, 4, 2, 1) == 0
+    assert tag_step(0, 8, 9, 1) == 0
+}

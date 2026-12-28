@@ -1,0 +1,284 @@
+/// Immutable directory pages. An offset table keeps a single lookup logarithmic
+/// without deserializing an entire large tree or an object per sibling.
+namespace bloodfs
+
+pub struct Directory {
+    pub data: Vec<u8>
+}
+
+priv fn bad_page() -> Fault {
+    Fault { code: std.os.EIO, message: "invalid directory data" }
+}
+
+pub fn object_id(s: str) -> bool {
+    s.len() == 40 && std.enc.is_lower_hex(s)
+}
+
+priv fn file_mode(mode: u32) -> bool {
+    mode == DIR_MODE || mode == LINK_MODE || mode == 0o100400 || mode == 0o100500
+}
+
+pub fn directory(move entries: Vec<Entry>) -> Directory fails { Fault } {
+    if entries.len() > 100_000 { fail bad_page() }
+    entries.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    let out = std.bytes.Bytes.with_capacity(12 + entries.len() * 64)
+    out.push_str("GHD1")
+    out.push_u32_le(entries.len().to_u32())
+    // Include a sentinel offset, so the last record needs no special case.
+    for _ in 0..=entries.len() { out.push_u32_le(0) }
+    for i in 0..entries.len() {
+        let item = entries[i]
+        if !valid_file_name(item.name) || !object_id(item.oid) || !file_mode(item.mode) ||
+            (i > 0 && entries[i-1].name == item.name) { fail bad_page() }
+        out.put_u32_le(8 + i * 4, out.len().to_u32())
+        out.push_u32_le(item.mode)
+        out.push_u64_le(item.size)
+        let _ = out.push_hex_decoded(item.oid) catch { std.Malformed { .. } => fail bad_page() }
+        out.push_str(item.name)
+    }
+    out.put_u32_le(8 + entries.len() * 4, out.len().to_u32())
+    Directory { data: out.into_vec() }
+}
+
+// Both the in-memory decoder and sparse SQLite reads use these checks.
+priv fn directory_header(header: [u8], size: u64) -> Option<u64> {
+    if header.len < 12 || !std.bytes.eq(header[0..4], "GHD1") { return .None }
+    let count = std.bytes.load_u32_le(header, 4).to_u64()
+    if count > 100_000 || 12 + count * 37 > size ||
+        std.bytes.load_u32_le(header, 8).to_u64() != 12 + 4 * count { return .None }
+    .Some(count)
+}
+
+priv fn directory_bounds(pair: [u8], count: u64, size: u64) -> Option<(u64, u64)> {
+    let from = std.bytes.load_u32_le(pair, 0).to_u64()
+    let end = std.bytes.load_u32_le(pair, 4).to_u64()
+    // 32 bytes of metadata and up to 255 raw filename bytes in hex with a marker.
+    if from < 12 + 4 * count || end > size || end <= from + 32 || end > from + 543 { return .None }
+    .Some((from, end))
+}
+
+pub fn directory_count(data: [u8]) -> u64 fails { Fault } {
+    let count = directory_header(data, data.len()) ?? fail bad_page()
+    if std.bytes.load_u32_le(data, 8 + count * 4).to_u64() != data.len() { fail bad_page() }
+    count
+}
+
+priv fn row_bytes(data: [u8], count: u64, i: u64) -> [u8] from { data } fails { Fault } {
+    let at = 8 + 4 * i
+    let (from, end) = directory_bounds(data[at..at+8], count, data.len()) ?? fail bad_page()
+    data[from..end]
+}
+
+pub fn Directory.entry_count(page: Directory) -> u64 fails { Fault } {
+    directory_count(page.data)?
+}
+
+pub fn directory_entry(data: [u8], i: u64) -> Entry fails { Fault } {
+    let count = directory_count(data)?
+    if i >= count { fail missing() }
+    entry_from_row(row_bytes(data, count, i)?)?
+}
+
+priv fn row_name(row: [u8]) -> str fails { Fault } {
+    let name = std.text.from_utf8_slice(row[32..row.len()]) catch {
+        std.Malformed { .. } => fail bad_page()
+    }
+    if !valid_file_name(name) || !file_mode(std.bytes.load_u32_le(row, 0)) { fail bad_page() }
+    name
+}
+
+priv fn entry_from_row(row: [u8]) -> Entry fails { Fault } {
+    Entry { name: row_name(row)?, mode: std.bytes.load_u32_le(row, 0),
+        size: std.bytes.load_u64_le(row, 4), oid: std.enc.hex_str(row[12..32]) }
+}
+
+// The storage lock pins one SQLite snapshot across the header and row reads.
+@derive(Copy)
+priv struct DirectoryCursor {
+    count: u64
+    size: u64
+}
+
+priv fn locked_directory(key: str) -> Option<DirectoryCursor> needs { Storage } fails { Fault } {
+    let .Some(size) = locked_payload(key)? else { return .None }
+    if size < 12 { return .None }
+    let header: [u8; 12] = [0; 12]
+    require_db(Storage.read(0, mut header))?
+    let .Some(count) = directory_header(header, size) else { return .None }
+    let last: [u8; 4] = [0; 4]
+    require_db(Storage.read(8 + 4 * count, mut last))?
+    if std.bytes.load_u32_le(last, 0).to_u64() != size { return .None }
+    .Some(DirectoryCursor { count, size })
+}
+
+priv fn DirectoryCursor.read_row(page: DirectoryCursor, i: u64, mut row: [u8]) -> Option<u64>
+    needs { Storage } fails { Fault } {
+    let pair: [u8; 8] = [0; 8]
+    require_db(Storage.read(8 + 4 * i, mut pair))?
+    let .Some((start, end)) = directory_bounds(pair, page.count, page.size) else { return .None }
+    let n = end - start
+    require_db(Storage.read(start, mut row[0..n]))?
+    .Some(n)
+}
+
+/// Check a page without copying it. A present empty directory has count zero.
+pub fn cached_directory_count(key: str) -> Option<u64> needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some(page) = locked_directory(key)? else { return .None }
+    .Some(page.count)
+}
+
+/// A missing or damaged page is a cache miss. An absent child of a valid
+/// directory is ENOENT. Return the sorted ordinal for subsequent scan reads.
+pub fn cached_child(key: str, name: str) -> Option<(u64, Entry)> needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    locked_child(key, name)?
+}
+
+priv fn locked_child(key: str, name: str) -> Option<(u64, Entry)> needs { Storage } fails { Fault } {
+    let .Some(page) = locked_directory(key)? else { return .None }
+    let row: [u8; 543] = [0; 543]
+    let lo: u64 = 0
+    let hi = page.count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let .Some(n) = page.read_row(mid, mut row)? else { return .None }
+        match std.bytes.cmp(row[32..n], name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => {
+                let entry = entry_from_row(row[0..n]) catch { Fault { .. } => return .None }
+                return .Some((mid, move entry))
+            },
+        }
+    }
+    fail missing()
+}
+
+/// Read up to one scan window of consecutive rows from the same page, clipped at EOF.
+pub fn cached_children(key: str, start: u64, length: u64) -> Option<Vec<Entry>>
+    needs { Storage } fails { Fault } {
+    require_db(Storage.lock())?
+    defer Storage.unlock()
+    let .Some(page) = locked_directory(key)? else { return .None }
+    if start >= page.count { return .Some([]) }
+    let count = std.num.min(PACK_WANTS, std.num.min(length, page.count - start))
+    let entries = Vec.with_capacity<Entry>(count)
+    let row: [u8; 543] = [0; 543]
+    for i in start..start+count {
+        let .Some(n) = page.read_row(i, mut row)? else { return .None }
+        let item = entry_from_row(row[0..n]) catch { Fault { .. } => return .None }
+        entries.push(move item)
+    }
+    .Some(move entries)
+}
+
+pub fn Directory.position(page: Directory, name: str) -> u64 fails { Fault } {
+    let count = page.entry_count()?
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = row_bytes(page.data, count, mid)?
+        match std.bytes.cmp(row[32..row.len()], name) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return mid,
+        }
+    }
+    fail missing()
+}
+
+priv fn Directory.lookup(page: Directory, name: str) -> Entry fails { Fault } {
+    page.item(page.position(name)?)?
+}
+
+pub fn Directory.item(page: Directory, i: u64) -> Entry fails { Fault } {
+    directory_entry(page.data, i)?
+}
+
+pub fn Directory.list(page: Directory) -> Vec<Entry> fails { Fault } {
+    let count = page.entry_count()?
+    let entries = Vec.with_capacity<Entry>(count)
+    for i in 0..count {
+        entries.push(entry_from_row(row_bytes(page.data, count, i)?)?)
+    }
+    entries
+}
+
+test "a directory can locate the first and last item and keep literal filenames" {
+    let id = "0000000000000000000000000000000000000032"
+    let first = Entry { name: ".env", mode: 0o100400, size: 901_234_567_890, oid: id.clone() }
+    let last = Entry { name: "β\nend", mode: LINK_MODE, size: 9, oid: id.clone() }
+    let dir = Entry { name: "dir", mode: DIR_MODE, size: 0, oid: id.clone() }
+    let page = directory([last.clone(), first.clone(), dir.clone()])?
+    assert page.lookup(".env")? == first
+    assert page.lookup("β\nend")? == last
+    assert page.lookup("dir")? == dir
+    assert (try page.lookup("DIR")).is_err()
+    assert page.list()? == [first, dir, last]
+    assert directory([])?.list()?.is_empty()
+}
+
+test "directory decoding rejects duplicate names, non-Git IDs and bad offsets" {
+    let item = Entry { name: "f", mode: 0o100500, size: 0,
+        oid: "0000000000000000000000000000000000000032" }
+    assert (try directory([item.clone(), item.clone()])).is_err()
+    let page = directory([item.clone()])?
+    page.data[9] = 20
+    assert (try page.list()).is_err()
+    item.oid = "00xy"
+    assert (try directory([item])).is_err()
+}
+
+test "sparse cached directory reads agree with full decoding and distinguish ENOENT" {
+    provide { Storage, std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("ghfs-directory-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        cache_open(std.path.join(tmp.path(), "cache.db"))?
+        let key = "tree/o/r/fixture"
+        assert cached_child(key, "x")? is .None
+        assert cached_directory_count(key)? is .None
+        assert cached_children(key, 0, 32)? is .None
+        cache_put(key, directory([])?.data)?
+        assert cached_directory_count(key)? == .Some(0)
+        assert cached_children(key, 0, 1)? == .Some([])
+        assert (try cached_child(key, "missing")) is .Err(Fault { code, .. }) && code == std.os.ENOENT
+
+        let oid = "0000000000000000000000000000000000000032"
+        let entries: Vec<Entry> = []
+        for i in 0..2048u64 {
+            entries.push(Entry { name: "file-$i", mode: 0o100400, size: i, oid: oid.clone() })
+        }
+        let long = std.text.from_utf8(Vec.filled<u8>(255, 'x'))?
+        entries.push(Entry { name: move long, mode: DIR_MODE, size: 0, oid: oid.clone() })
+        entries.push(Entry { name: "λ\nlink", mode: LINK_MODE, size: 11, oid: oid.clone() })
+        let page = directory(move entries)?
+        cache_put(key, page.data)?
+        let full = page.list()?
+        assert cached_directory_count(key)? == .Some(full.len())
+        for i in [0u64, 1, 31, 32, 127, 512, 1025, 2047, 2048, 2049] {
+            assert cached_child(key, full[i].name)? == .Some((i, full[i].clone()))
+            let end = std.num.min(i + 32, full.len())
+            assert cached_children(key, i, 32)? == .Some(full.slice(i, end))
+        }
+        assert cached_children(key, 3, 0)? == .Some([])
+        assert cached_children(key, std.u64.MAX, 32)? == .Some([])
+        assert cached_children(key, 0, std.u64.MAX)? == .Some(full.slice(0, 96))
+        assert (try cached_child(key, "file-")) is .Err(Fault { code, .. }) && code == std.os.ENOENT
+
+        // Damage a row boundary reached by the first binary search probe.
+        let mid = full.len() / 2
+        page.data[8 + 4 * mid + 3] = 255
+        cache_put(key, page.data)?
+        assert cached_child(key, full[mid].name)? is .None
+        assert cached_children(key, mid, 1)? is .None
+        page.data[8] = 0
+        cache_put(key, page.data)?
+        assert cached_directory_count(key)? is .None
+        cache_put(key, "short")?
+        assert cached_child(key, "file-1")? is .None
+    }
+}

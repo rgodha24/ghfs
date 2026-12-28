@@ -1,0 +1,345 @@
+/// Fetch blobs, commits and individual trees in self-contained Git packs.
+/// No local object database or temporary files. Verify every object first.
+namespace bloodfs
+
+// Per-object and delta instruction limits stay fixed as scan windows grow.
+priv const PACK_BYTES: u64 = 1_048_576
+priv const PACK_WANTS: u64 = 96
+// An established recursive walk may combine more tiny files without
+// increasing the 1 MiB budget for speculative reads outside the folder.
+priv const TINY_WANTS: u64 = 256
+// Reserve 64 KiB for each unmeasured neighbor. This bounds the group's
+// total inflated size. Keep it out of the parallel scan collector.
+priv const UNSIZED_WANTS: u64 = 32
+priv const BATCH_BYTES: u64 = 3 * PACK_BYTES
+priv const PACK_WIRE: u64 = BATCH_BYTES + PACK_BYTES
+// A wide directory may be larger than a blob or commit. This separate
+// allowance applies only to a single tree with no delta base.
+priv const TREE_BYTES: u64 = 8 * PACK_BYTES
+priv const TREE_WIRE: u64 = TREE_BYTES + PACK_BYTES
+
+priv struct BatchPlan {
+    post: str
+    index: Map<str, u64>
+    size: u64
+    measure: bool
+}
+
+priv fn valid_batch_size(count: u64, size: u64) -> bool {
+    (count <= PACK_WANTS && size <= BATCH_BYTES) || (count <= TINY_WANTS && size <= PACK_BYTES)
+}
+
+priv fn batch_plan(wants: Vec<Entry>, measure: bool = false) -> BatchPlan fails { Fault } {
+    if wants.len() > TINY_WANTS { fail invalid("too many Git blob requests") }
+    if measure && (wants.len() < 2 || wants.len() > UNSIZED_WANTS) { fail invalid("invalid Git measurement group") }
+    let post = "0012command=fetch\n0001"
+    let index = Map.new<str, u64>()
+    let size: u64 = 0
+    for i in 0..wants.len() {
+        let entry = wants[i]
+        // Only the first (demanded) file has a known size in this mode.
+        // Ordinary packs reject every unknown size, including at index 0.
+        let allowance = entry.size
+        if measure {
+            if entry.mode == LINK_MODE || (i != 0 && allowance != UNKNOWN_SIZE) ||
+                (i == 0 && (allowance == 0 || allowance > SMALL_FILE)) { fail invalid("invalid Git measurement") }
+            if i != 0 { allowance = SMALL_FILE }
+        }
+        if entry.mode == DIR_MODE || !object_id(entry.oid) || index.contains(entry.oid) ||
+            allowance > PACK_BYTES || allowance > BATCH_BYTES - size {
+            fail invalid("invalid, duplicate or oversized Git blob request")
+        }
+        size += allowance
+        index.insert(entry.oid.clone(), i)
+        post.push("0032want ${entry.oid}\n")
+    }
+    if !valid_batch_size(wants.len(), size) { fail invalid("oversized Git blob request") }
+    post.push("000eofs-delta\n0010no-progress\n0009done\n0000")
+    BatchPlan { post: move post, index: move index, size, measure }
+}
+
+priv fn bad_pack() -> Fault {
+    Fault { code: std.os.EIO, message: "GitHub returned an invalid or incomplete Git pack" }
+}
+
+// Pack data may split anywhere, including in a zlib stream or the checksum.
+// Channel 2 reports progress. An error or an incomplete reply fails the batch.
+priv fn unframe_pack(wire: [u8], limit: u64 = PACK_WIRE) -> Vec<u8> fails { Fault } {
+    let r = std.bytes.Reader.new(wire)
+    if wire.len() > limit || !std.bytes.eq(r.take(13) ?? fail bad_pack(), "000dpackfile\n") {
+        fail bad_pack()
+    }
+    let pack = Vec.with_capacity<u8>(wire.len())
+    loop {
+        let len: u64 = 0
+        for c in (r.take(4) ?? fail bad_pack()) {
+            let digit = std.enc.hex_nibble(c) ?? fail bad_pack()
+            len = len * 16 + digit.to_u64()
+        }
+        if len == 0 || len == 2 {
+            if !r.is_empty() && (len != 0 || !std.bytes.eq(wire[r.pos()..wire.len()], "0002")) {
+                fail bad_pack()
+            }
+            break
+        }
+        if len < 5 || len > 65520 { fail bad_pack() }
+        let channel = r.u8() ?? fail bad_pack()
+        let body = r.take(len - 5) ?? fail bad_pack()
+        if channel == 1 { pack.push_bytes(body) }
+        else if channel != 2 { fail bad_pack() }
+    }
+    pack
+}
+
+// The entry header starts with four size bits. Delta sizes start with zero
+// bits. Three more groups of seven cover both bounded integer formats.
+priv fn pack_number(mut r: std.bytes.Reader, total: u64, weight: u64, tree: bool = false) -> u64 fails { Fault } {
+    let size = total
+    let factor = weight
+    for _ in 0..3 {
+        let b = r.u8() ?? fail bad_pack()
+        size += (b & 127).to_u64() * factor
+        if size > PACK_BYTES {
+            if !tree { fail bad_pack() }
+            if size > TREE_BYTES { fail tree_limit() }
+        }
+        if b < 128 { return size }
+        factor *= 128
+    }
+    fail bad_pack()
+}
+
+priv fn delta_base(mut r: std.bytes.Reader, start: u64, offsets: Map<u64, u64>) -> u64 fails { Fault } {
+    let b = r.u8() ?? fail bad_pack()
+    let distance = (b & 127).to_u64()
+    while b >= 128 {
+        if distance > start { fail bad_pack() }
+        b = r.u8() ?? fail bad_pack()
+        distance = (distance + 1) * 128 + (b & 127).to_u64()
+    }
+    if distance == 0 || distance > start { fail bad_pack() }
+    offsets.lookup(start - distance) ?? fail bad_pack()
+}
+
+// Each set bit in a copy command supplies one byte of the offset or count.
+priv fn copy_number(mut r: std.bytes.Reader, mask: u8) -> u64 fails { Fault } {
+    let m = mask
+    let total: u64 = 0
+    let factor: u64 = 1
+    while m != 0 {
+        if m & 1 != 0 { total += (r.u8() ?? fail bad_pack()).to_u64() * factor }
+        m >>= 1
+        factor *= 256
+    }
+    total
+}
+
+priv fn apply_delta(raw: [u8], base: [u8], remaining: u64) -> Vec<u8> fails { Fault } {
+    // Git's minimum delta includes two sizes, an opcode and data.
+    if raw.len() < 4 { fail bad_pack() }
+    let r = std.bytes.Reader.new(raw)
+    if pack_number(mut r, 0, 1)? != base.len() { fail bad_pack() }
+    let size = pack_number(mut r, 0, 1)?
+    if size > remaining { fail bad_pack() }
+    let bytes = Vec.with_capacity<u8>(size)
+    while !r.is_empty() {
+        let c = r.u8() ?? fail bad_pack()
+        if c == 0 { fail bad_pack() }
+        if c < 128 {
+            let n = c.to_u64()
+            if n > size - bytes.len() { fail bad_pack() }
+            bytes.push_bytes(r.take(n) ?? fail bad_pack())
+        } else {
+            let offset = copy_number(mut r, c & 15)?
+            let n = copy_number(mut r, (c >> 4) & 7)?
+            if n == 0 { n = 65536 }
+            if offset + n > base.len() || n > size - bytes.len() { fail bad_pack() }
+            bytes.push_bytes(base[offset..offset+n])
+        }
+    }
+    if bytes.len() != size { fail bad_pack() }
+    bytes
+}
+
+priv struct PackedObject {
+    kind: u8
+    oid: str
+    bytes: Vec<u8>
+    // An independently decodable zlib stream, indexed in the unframed pack.
+    stream: Option<(u64, u64)> = .None
+}
+
+@derive(Copy)
+priv enum PackPurpose {
+    Blobs { count: u64, total: u64 }
+    Commit
+    TagTargets { count: u64 }
+    Tree
+    Subtrees
+}
+
+priv fn packed_oid(kind: u8, data: [u8]) -> str {
+    if kind == 3 { return blob_oid(data) }
+    let name = if kind == 1 { "commit" } else if kind == 2 { "tree" } else { "tag" }
+    let hash = std.crypto.Sha1.new()
+    hash.update("$name ${data.len()}\0")
+    hash.update(data)
+    std.enc.hex_str(hash.finish())
+}
+
+// Decode self-contained packs in wire order. Backward OFS and REF deltas
+// share their base's object kind. A thin pack or forward reference is invalid
+// for this client, which never advertises local objects to the server.
+priv fn unpack_objects(pack: [u8], purpose: PackPurpose) -> Vec<PackedObject> fails { Fault } {
+    let tree = purpose is .Tree
+    let limit = if tree { TREE_WIRE } else { PACK_WIRE }
+    if pack.len() < 32 || pack.len() > limit { fail bad_pack() }
+    let end = pack.len() - 20
+    let data = pack[0..end]
+    if !std.bytes.eq(pack[end..pack.len()], std.crypto.sha1(data)) { fail bad_pack() }
+    let r = std.bytes.Reader.new(data)
+    if !std.bytes.eq(r.take(8) ?? fail bad_pack(), "PACK\0\0\0\x02") { fail bad_pack() }
+    let n = (r.u32_be() ?? fail bad_pack()).to_u64()
+    let remaining = PACK_BYTES
+    match purpose {
+        .Blobs { count, total } => {
+            if n != count || !valid_batch_size(count, total) { fail bad_pack() }
+            remaining = total
+        },
+        .Commit => {
+            // One commit and at most four annotated tags.
+            if n == 0 { fail bad_pack() }
+            if n > 5 { fail missing() }
+        },
+        .TagTargets { count } => {
+            // The filter can omit non-commit targets even for explicit wants.
+            if n == 0 || n > count || count > TAG_WINDOW { fail bad_pack() }
+        },
+        .Subtrees => {
+            if n == 0 || n > 1024 { fail tree_limit() }
+            remaining = BATCH_BYTES
+        },
+        .Tree => {
+            if n != 1 { fail bad_pack() }
+            remaining = TREE_BYTES
+        },
+    }
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let offsets = Map.new<u64, u64>()
+    let by_oid = Map.new<str, u64>()
+    let objects = Vec.with_capacity<PackedObject>(n)
+    let instructions = PACK_BYTES
+    for i in 0..n {
+        let start = r.pos()
+        let header = r.u8() ?? fail bad_pack()
+        let kind = (header >> 4) & 7
+        let delta = kind == 6 || kind == 7
+        // A single tree has no delta base. Git can also include an explicitly
+        // wanted blob even with filter tree:0. Check types before allocating.
+        if tree {
+            if kind != 2 { fail bad_pack() }
+        } else if !delta {
+            if purpose is .Commit {
+                if kind == 2 || kind == 3 { fail missing() }
+                if kind != 1 && kind != 4 { fail bad_pack() }
+            } else if purpose is .TagTargets { .. } {
+                if kind < 1 || kind > 3 { fail bad_pack() }
+            } else if purpose is .Subtrees {
+                if kind != 2 { fail bad_pack() }
+            } else if kind != 3 { fail bad_pack() }
+        }
+        let size = (header & 15).to_u64()
+        if header >= 128 { size = pack_number(mut r, size, 16, tree)? }
+        let base: u64 = 0
+        if delta {
+            if size > instructions { fail bad_pack() }
+            instructions -= size
+            if kind == 6 {
+                base = delta_base(mut r, start, offsets)?
+            } else {
+                let oid = std.enc.hex_str(r.take(20) ?? fail bad_pack())
+                base = by_oid.lookup(oid) ?? fail bad_pack()
+            }
+            kind = objects[base].kind
+        } else if size > remaining { fail bad_pack() }
+
+        // A Git delta stream contains instructions and requires a base.
+        // Whole blobs may already have the exact representation the cache
+        // needs. Only retain streams validated under its stricter block cap.
+        let out = Vec.with_capacity<u8>(size)
+        let from = r.pos()
+        let reuse = !delta && kind == 3 && size >= CODEC_MIN && size <= CODEC_MAX
+        let opts = std.compress.deflate.Options { max_out: size, size_hint: size,
+            max_blocks: if reuse { CODEC_BLOCKS } else { 1024 } }
+        let inflated = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+            data[from..end], opts, mut scratch, mut out) catch {
+            std.compress.deflate.Error.BlockLimit if reuse => {
+                // More blocks are legal in a pack. Re-encode this one locally.
+                reuse = false
+                opts.max_blocks = 1024
+                std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+                    data[from..end], opts, mut scratch, mut out) catch { _ => fail bad_pack() }
+            },
+            _ => fail bad_pack(),
+        }
+        if inflated.written != size || r.skip(inflated.consumed).is_none() { fail bad_pack() }
+        let stream: Option<(u64, u64)> = if reuse && saves_blob_space(size, inflated.consumed) {
+            .Some((from, r.pos()))
+        } else { .None }
+        let bytes = if delta { apply_delta(out.view_of(), objects[base].bytes.view_of(), remaining)? }
+            else { move out }
+        let oid = packed_oid(kind, bytes.view_of())
+        if by_oid.contains(oid) { fail bad_pack() }
+        by_oid.insert(oid.clone(), i)
+        offsets.insert(start, i)
+        remaining -= bytes.len()
+        objects.push(PackedObject { kind, oid: move oid, bytes: move bytes, stream })
+    }
+    if !r.is_empty() { fail bad_pack() }
+    objects
+}
+
+// These vectors have identical want order, independent of wire order.
+// Keep the pack alive only while a cache writer may need its zlib streams.
+priv struct BlobBatch {
+    blobs: Vec<Vec<u8>>
+    streams: Vec<Option<(u64, u64)>>
+    pack: Vec<u8>
+}
+
+priv fn decode_pack(move pack: Vec<u8>, plan: BatchPlan, wants: Vec<Entry>) -> BlobBatch fails { Fault } {
+    let objects = unpack_objects(pack, .Blobs { count: wants.len(), total: plan.size })?
+    let blobs = Vec.with_capacity<Vec<u8>>(wants.len())
+    let streams = Vec.filled<Option<(u64, u64)>>(wants.len(), .None)
+    for _ in 0..wants.len() { blobs.push([]) }
+    for obj in move objects {
+        let i = plan.index.lookup(obj.oid) ?? fail bad_pack()
+        if plan.measure && i != 0 {
+            // unpack_objects has enforced the combined budget and checked
+            // every object. Let a larger source file use space left by
+            // smaller neighbors instead of retrying all of them separately.
+            if obj.bytes.is_empty() || obj.bytes.len() > 2 * SMALL_FILE { fail bad_pack() }
+        } else if wants[i].size != obj.bytes.len() { fail bad_pack() }
+        streams[i] = obj.stream
+        blobs[i] = move obj.bytes
+    }
+    BlobBatch { blobs: move blobs, streams: move streams, pack: move pack }
+}
+
+priv fn fetch_pack(repo: str, wants: Vec<Entry>, measure: bool = false) -> BlobBatch
+    needs { Http, Storage, Runtime } fails { Fault } {
+    let plan = batch_plan(wants, measure)?
+    let overhead = if measure { SMALL_FILE } else { PACK_BYTES }
+    let wire = upload_pack(repo, plan.post, plan.size + overhead)?
+    let pack = unframe_pack(wire)?
+    decode_pack(move pack, plan, wants)?
+}
+
+/// Supply unique blob identities. Results follow caller order, independent
+/// of the object layout Git chose for its response.
+pub fn fetch_batch(repo: str, wants: Vec<Entry>) -> Vec<Vec<u8>>
+    needs { Http, Storage, Runtime } fails { Fault } {
+    if wants.is_empty() { return [] }
+    let batch = fetch_pack(repo, wants)?
+    move batch.blobs
+}

@@ -1,0 +1,64 @@
+namespace bloodfs
+
+/// Bare integers are bytes. Short units (50g) and IEC units (50GiB) are
+/// binary. Reject ambiguous decimal suffixes rather than rounding a cap.
+pub fn parse_size(text: str) -> u64 fails { Fault } {
+    let raw = text.trim()
+    let at: u64 = 0
+    while at < raw.len() && raw.byte(at) >= '0' && raw.byte(at) <= '9' { at += 1 }
+    let invalid = Fault { code: std.os.EINVAL, message: "expected bytes or a binary size such as 50g or 50GiB" }
+    if at == 0 { fail invalid }
+    let amount = std.num.parse_u64(raw[0..at]) ?? 0
+    let suffix = std.text.ascii_lower_str(raw[at..raw.len()].clone())
+    let unit: u64 = match suffix {
+        "" | "b" => 1,
+        "k" | "kib" => 1024,
+        "m" | "mib" => 1_048_576,
+        "g" | "gib" => 1_073_741_824,
+        "t" | "tib" => 1_099_511_627_776,
+        _ => fail invalid,
+    }
+    if amount == 0 || amount > std.u64.MAX / unit { fail invalid }
+    amount * unit
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes == 0 { return "0B" }
+    if bytes % 1_099_511_627_776 == 0 { "${bytes / 1_099_511_627_776}TiB" }
+    else if bytes % 1_073_741_824 == 0 { "${bytes / 1_073_741_824}GiB" }
+    else if bytes % 1_048_576 == 0 { "${bytes / 1_048_576}MiB" }
+    else if bytes % 1024 == 0 { "${bytes / 1024}KiB" }
+    else { "${bytes}B" }
+}
+
+// Show an exact ceiling alongside usage rounded to a tenth of a large unit.
+priv fn usage_text(bytes: u64) -> str {
+    let (scale, suffix): (u64, str) = if bytes >= 1_099_511_627_776 { (1_099_511_627_776, "TiB") }
+        else if bytes >= 1_073_741_824 { (1_073_741_824, "GiB") }
+        else if bytes >= 1_048_576 { (1_048_576, "MiB") }
+        else { return size_text(bytes) }
+    let tenths = bytes / scale * 10 + ((bytes % scale) * 10 + scale / 2) / scale
+    if tenths % 10 == 0 { "${tenths / 10}$suffix" }
+    else { "${tenths / 10}.${tenths % 10}$suffix" }
+}
+
+test "binary shorthand, IEC names, and exact bytes" {
+    assert parse_size("50g")? == DEFAULT_MAX_BYTES
+    assert parse_size(" 50GiB ")? == DEFAULT_MAX_BYTES
+    assert parse_size("50G")? == DEFAULT_MAX_BYTES
+    assert parse_size("65537")? == 65537
+    assert parse_size("1mib")? == 1_048_576
+    assert size_text(0) == "0B"
+    assert size_text(DEFAULT_MAX_BYTES) == "50GiB"
+    assert size_text(65537) == "65537B"
+    assert usage_text(28_672) == "28KiB"
+    assert usage_text(1_572_864) == "1.5MiB"
+    assert usage_text(1_999_999_999) == "1.9GiB"
+    assert usage_text(DEFAULT_MAX_BYTES - 1) == "50GiB"
+}
+
+test "invalid sizes never turn into accidental cache limits" {
+    for s in ["", "0", "-1g", "1.5g", "50GB", "５０g", "17000000t", "18446744073709551616"] {
+        assert (try parse_size(s)).is_err()
+    }
+}

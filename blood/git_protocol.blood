@@ -1,0 +1,201 @@
+/// Git protocol v2 revalidates a single ref without spending REST quota.
+/// Listing the by-ref directory uses the same command with wider prefixes.
+namespace bloodfs
+
+priv fn ref_filter(mut out: str, prefix: str) {
+    let line = "ref-prefix $prefix\n"
+    std.text.push_hex_u64(mut out, line.len() + 4, 4)
+    out.push(line)
+}
+
+priv fn explicit_ref(selector: str) -> bool {
+    selector == "HEAD" || selector.starts_with("refs/heads/") || selector.starts_with("refs/tags/")
+}
+
+priv fn ref_base(name: str) -> str {
+    if name.starts_with("refs/heads/") { return name[11..name.len()].clone() }
+    if name.starts_with("refs/tags/") { return name[10..name.len()].clone() }
+    name.clone()
+}
+
+priv fn ls_refs_request(selector: str) -> str {
+    let out = "0014command=ls-refs\n0001"
+    out.push("0009peel\n")
+    if selector == "HEAD" {
+        ref_filter(mut out, selector)
+    } else {
+        // A single observation can update both exact aliases and the short
+        // name, including when a deleted branch reveals a same-named tag.
+        let base = ref_base(selector)
+        ref_filter(mut out, "refs/heads/$base")
+        ref_filter(mut out, "refs/tags/$base")
+    }
+    out.push("0000")
+    out
+}
+
+priv fn invalid_refs() -> Fault {
+    Fault { code: std.os.EIO, message: "invalid GitHub ls-refs response" }
+}
+
+priv fn visit_refs(bytes: [u8], visit: (str, str) -> () from { visit }) fails { Fault } {
+    let at: u64 = 0
+    loop {
+        if bytes.len() - at < 4 { fail invalid_refs() }
+        let len: u64 = 0
+        for b in bytes[at..at+4] {
+            let digit = std.enc.hex_nibble(b) ?? fail invalid_refs()
+            len = len * 16 + digit.to_u64()
+        }
+        if len == 0 {
+            let tail = bytes[at+4..bytes.len()]
+            if tail.len() > 0 && !std.bytes.eq(tail, "0002") { fail invalid_refs() }
+            break
+        }
+        if len < 4 || len > 65520 || len > bytes.len() - at { fail invalid_refs() }
+        let body = bytes[at+4..at+len]
+        let end = if body.len() > 0 && body[body.len()-1] == '\n' { body.len() - 1 } else { body.len() }
+        let line = std.text.from_utf8_slice(body[0..end]) catch { std.Malformed { .. } => fail invalid_refs() }
+        let parts = line.split(" ")
+        if parts.len() < 2 || !object_id(parts[0]) { fail invalid_refs() }
+        let name = parts[1]
+        if !explicit_ref(name) || name == "refs/heads/" || name == "refs/tags/" ||
+            name.contains("\0") || name.contains("\n") || name.contains("\r") { fail invalid_refs() }
+        let oid = parts[0].clone()
+        let peeled = false
+        for i in 2..parts.len() {
+            if parts[i].starts_with("peeled:") {
+                if peeled { fail invalid_refs() }
+                peeled = true
+                oid = parts[i][7..parts[i].len()].clone()
+                if !object_id(oid) { fail invalid_refs() }
+            }
+        }
+        visit(name, oid)
+        at += len
+    }
+}
+
+// Keep both complete names. Collapsing a branch and a tag on insertion
+// loses the tag's peeled target and makes a later deletion ambiguous.
+priv fn parse_catalog(bytes: [u8]) -> Map<str, str> fails { Fault } {
+    let refs = Map.new<str, str>()
+    let duplicate = false
+    visit_refs(bytes) { name, oid =>
+        if name != "HEAD" {
+            let count = refs.len()
+            if refs.put(name.clone(), oid.clone()) != count { duplicate = true }
+        }
+    }?
+    if duplicate { fail invalid_refs() }
+    refs
+}
+
+priv fn reserved_ref(name: str) -> bool {
+    explicit_ref(name) || (name.len() == 40 && object_id(std.text.ascii_lower_str(name)))
+}
+
+priv fn display_ref(refs: Map<str, str>, name: str) -> Option<str> {
+    let base = ref_base(name)
+    // A literal "HEAD" or 40-digit ref would resolve a different object.
+    if reserved_ref(base) { return .Some(name.clone()) }
+    if name.starts_with("refs/tags/") && refs.contains("refs/heads/$base") { return .None }
+    .Some(move base)
+}
+
+priv fn parse_refs(bytes: [u8]) -> Vec<str> fails { Fault } {
+    let refs = parse_catalog(bytes)?
+    let names: Vec<str> = []
+    for name in refs.keys_view() {
+        if display_ref(refs, name) is .Some(short) { names.push(move short) }
+    }
+    names.sort()
+    names
+}
+
+priv struct RefTargets {
+    branch: str
+    tag: str
+}
+
+// Prefix responses can also contain main-backup when resolving main.
+// Keep only the exact pair and only after validating the full response.
+priv fn ref_targets(bytes: [u8], selector: str) -> RefTargets fails { Fault } {
+    let base = ref_base(selector)
+    let primary = if selector == "HEAD" { "HEAD" } else { "refs/heads/$base" }
+    let secondary = "refs/tags/$base"
+    let branch = ""
+    let tag = ""
+    let duplicate = false
+    visit_refs(bytes) { name, oid =>
+        if name == primary {
+            if !branch.is_empty() { duplicate = true }
+            branch = oid.clone()
+        } else if selector != "HEAD" && name == secondary {
+            if !tag.is_empty() { duplicate = true }
+            tag = oid.clone()
+        }
+    }?
+    if duplicate { fail invalid_refs() }
+    RefTargets { branch: move branch, tag: move tag }
+}
+
+priv fn selects_tag(pair: RefTargets, selector: str) -> bool {
+    selector.starts_with("refs/tags/") || (!explicit_ref(selector) && pair.branch.is_empty())
+}
+
+priv fn select_ref(pair: RefTargets, selector: str) -> str {
+    if selects_tag(pair, selector) { return pair.tag.clone() }
+    pair.branch.clone()
+}
+
+priv fn parse_ref(bytes: [u8], selector: str) -> str fails { Fault } {
+    let target = select_ref(ref_targets(bytes, selector)?, selector)
+    if target.is_empty() { fail missing() }
+    target
+}
+
+test "ls-refs asks for heads and tags with one delimiter and flush" {
+    assert ls_refs_request("") == "0014command=ls-refs\n00010009peel\n001bref-prefix refs/heads/\n001aref-prefix refs/tags/\n0000"
+    assert ls_refs_request("HEAD") == "0014command=ls-refs\n00010009peel\n0014ref-prefix HEAD\n0000"
+    let oid = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"
+    let wire = "0040$oid refs/heads/topic/x\n003d$oid refs/heads/main\n003c$oid refs/tags/main\n00000002"
+    assert parse_refs(wire)? == ["main", "topic/x"]
+    assert parse_refs("0000")?.is_empty()
+    assert parse_ref(wire, "topic/x")? == oid
+    assert (try parse_ref(wire, "mai")).is_err()
+}
+
+test "annotated tags peel to commits and exact branches win name collisions" {
+    let oid = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"
+    let peeled = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    let tag = "006c$oid refs/tags/main peeled:$peeled\n"
+    assert parse_ref("${tag}0000", "main")? == peeled
+    assert parse_ref("${tag}003d$oid refs/heads/main\n0000", "main")? == oid
+    let listing = "${tag}003d$oid refs/heads/main\n0000"
+    assert parse_ref(listing, "refs/tags/main")? == peeled
+    assert parse_ref(listing, "refs/heads/main")? == oid
+    assert parse_refs(listing)? == ["main"]
+    let all = parse_catalog(listing)?
+    assert all.get("refs/heads/main")? == oid && all.get("refs/tags/main")? == peeled
+    assert (try parse_ref("${tag}0000", "refs/heads/main")).is_err()
+    assert (try parse_ref("${tag}${tag}0000", "main")).is_err()
+    assert (try parse_catalog("${tag}${tag}0000")).is_err()
+}
+
+test "reserved names remain addressable through their full ref path" {
+    let oid = "7fd1a60b01f91b314f59955a4e4d4e80d8edf11d"
+    let names = Map.new<str, str>()
+    for name in ["refs/heads/$oid", "refs/tags/HEAD", "refs/heads/refs/tags/x"] {
+        assert display_ref(names, name) == .Some(name.clone())
+    }
+    assert ls_refs_request("topic") == ls_refs_request("refs/heads/topic")
+    assert ls_refs_request("topic") == ls_refs_request("refs/tags/topic")
+    assert ls_refs_request("refs/tags/HEAD") != ls_refs_request("HEAD")
+}
+
+test "ls-refs never publishes a truncated or malformed reply" {
+    let broken: Vec<str> = ["", "000", "0001", "0000x", "0003", "004ahello", "00xx", "0009abcde0000",
+        "003d7fd1a60b01f91b314f59955a4e4d4e80d8edf11d refs/heads/main\n"]
+    for reply in broken { assert (try parse_refs(reply)).is_err() }
+}
