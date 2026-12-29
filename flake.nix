@@ -22,7 +22,10 @@
       blood-toolchain = blood.${system}.toolchain;
     });
 
-    checks = forSystems (system: {inherit (blood.${system}) ghfs;});
+    checks = forSystems (system: {
+      inherit (blood.${system}) ghfs;
+      mount-auth = import ./nix/test-mount-auth.nix {pkgs = nixpkgs.legacyPackages.${system};};
+    });
 
     devShells = forSystems (system: let
       pkgs = nixpkgs.legacyPackages.${system};

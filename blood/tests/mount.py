@@ -482,7 +482,19 @@ def exercise(binary, root, origin):
         proc.send_signal(signal.SIGINT)
         assert proc.wait(timeout=10) == 0
     print("Stale reads during a blocked background refresh and Ctrl-C unmount passed.")
-    if not MAC:
+    if MAC:
+        # launchd restarts the service on the same path. A client can still
+        # have the old directory and a file open when the service stops.
+        with ExitStack() as clients:
+            with mount(binary, point, env, "--offline"):
+                names = clients.enter_context(os.scandir(repo))
+                next(names)
+                client = clients.enter_context((repo / "README").open("rb"))
+                assert client.read(1) == b"b"
+        with mount(binary, point, env, "--offline"):
+            assert (repo / "README").read_bytes() == b"background refresh\n"
+        print("NFS released a busy mount on SIGTERM and restarted on the same path.")
+    else:
         linux_shutdown(binary, point, env, origin)
 
 

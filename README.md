@@ -66,6 +66,17 @@ Encode a literal percent sign in a ref as `%25`. File names are literal. The roo
 and owner directories show recently visited names. Type any valid owner and repository
 directly to visit it for the first time. Everything is read-only.
 
+## Private repositories
+
+The [Nix services](docs/nix.mdx#private-repositories) look up the mount
+owner's GitHub CLI login once at startup. Manual mounts and direct commands
+use `GH_TOKEN` or `GITHUB_TOKEN` from their own environment. In Bash or Zsh
+you can pass your existing GitHub CLI login to a single command.
+
+```sh
+GH_TOKEN="$(gh auth token --hostname github.com)" ghfs ls owner/private-repo
+```
+
 ## Searching a repository
 
 Use the search tool you already have. A narrower path or glob can save
@@ -113,8 +124,7 @@ Use `--offline` with `mount`, `ls`, `stat` or `cat` to prohibit network access.
   many directory pages in a second request. No listing downloads file contents.
 - Git protocol v2 resolves refs and batches nearby small files during scans. Standalone
   reads normally use the raw CDN. GitHub can still throttle a workload.
-- Set `GH_TOKEN` or `GITHUB_TOKEN` in the environment of each process that needs
-  authenticated access. Tokens go only to the built-in GitHub endpoints. The program
+- Tokens go only to the built-in GitHub endpoints. The program
   honors retry and reset headers. Repeated secondary limits increase the wait
   across processes. See active pauses in `ghfs cache --json`.
 - When the REST budget reaches its last 10% and GitHub reports a reset time,

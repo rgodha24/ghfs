@@ -53,10 +53,22 @@ account if they need to stay isolated.
 
 ## GitHub requests
 
-Public repositories work anonymously. To use authenticated access, pass a
-read-only token through the process environment, including the service
-environment if you use a managed mount. ghfs never runs `gh auth token`.
-Do not put tokens in a Nix expression, a command-line argument or a URL.
+Public repositories work anonymously. For a private repository, pass a token
+with read access in `GH_TOKEN` or `GITHUB_TOKEN`. GitHub can report a private
+repository as missing when the process has no access. A direct command and
+a running mount have separate environments, even when they share a cache.
+
+The [Nix service launcher](/nix#private-repositories) can supply a saved
+GitHub CLI login at startup. In Bash or Zsh you can also pass that login to
+a manual mount.
+
+```sh
+GH_TOKEN="$(gh auth token --hostname github.com)" ghfs mount
+```
+
+The executable uses native HTTP for all repository requests. It sends tokens
+only to the built-in GitHub endpoints. Keep tokens out of Nix expressions,
+command-line arguments and URLs.
 
 The normal path uses GitHub Trees for directory metadata, Git for revalidation
 and the raw CDN for most files. All processes sharing a cache can run one REST,

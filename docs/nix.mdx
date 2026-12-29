@@ -5,10 +5,11 @@ description: Install ghfs 0.3.0 and run a read-only mount with Home Manager or N
 
 The flake supports x86-64 and ARM64 Linux, and Apple Silicon running macOS 15
 or later. See [installation](/install) for the Linux compiler's CPU requirements.
-To pin ghfs in an existing flake, add this input.
+To use the current service modules, add this input and commit the resulting
+`flake.lock` to pin the revision.
 
 ```nix
-inputs.ghfs.url = "github:rgodha24/ghfs/v0.3.0";
+inputs.ghfs.url = "github:rgodha24/ghfs";
 ```
 
 To try the CLI without editing your configuration, run
@@ -23,6 +24,7 @@ nix run github:rgodha24/ghfs/v0.3.0 -- --version
 | `packages.<system>.blood` | Alias for the default package |
 | `packages.<system>.blood-toolchain` | Pinned Blood compiler and matching standard library |
 | `checks.<system>.ghfs` | Release build, `make check` and an installed version check |
+| `checks.<system>.mount-auth` | Service startup and credential selection with a simulated login |
 | `devShells.<system>.default` | Compiler, platform libraries and development tools |
 | `homeManagerModules.default` | A per-user systemd or launchd service |
 | `nixosModules.default` | A systemd system service on Linux |
@@ -87,6 +89,27 @@ assumes an existing user named `alice` and an unused mount directory.
 Supply `ghfs` through `specialArgs` or import the module from the flake.
 The Linux services put `/run/wrappers/bin` first on `PATH` so the system
 `fusermount3` wrapper takes precedence.
+
+## Private repositories
+
+The service uses `GH_TOKEN` first, then `GITHUB_TOKEN`. If neither is set,
+the launcher runs `gh auth token --hostname github.com` once as the mount
+owner. This reads the saved login locally. A failed lookup or a five-second
+timeout leaves the mount anonymous. The launcher skips the lookup when
+`GHFS_API_URL` is set. Listings, reads and searches never invoke `gh`.
+
+Sign in as the service user with `gh auth login --hostname github.com` and
+restart the mount after signing in or switching accounts. On macOS the
+login Keychain can be available to the launch agent even when an SSH shell
+cannot access it. On a shared Mac, review the [local NFS access rules](/how-it-works#platform-details)
+before mounting private repositories. On Linux a user service and a system
+service running as root can have different logins.
+
+The launcher uses `pkgs.gh` by default. Set `services.ghfs.ghPackage` to a
+different GitHub CLI package or to `null` to skip login discovery. This option
+requires a module newer than the original `v0.3.0` tag. Direct commands
+such as `ghfs ls` use [their own environment](/configuration#github-requests).
+Never put a token in a Nix expression, unit file or plist.
 
 ## GitHub requests
 

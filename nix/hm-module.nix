@@ -5,6 +5,10 @@
   ...
 }: let
   cfg = config.services.ghfs;
+  launcher = import ./mount.nix {
+    inherit pkgs;
+    inherit (cfg) package ghPackage;
+  };
   sessionVariables =
     lib.optionalAttrs (cfg.mountPoint != null) {GHFS_MOUNT_POINT = cfg.mountPoint;}
     // lib.optionalAttrs (cfg.cacheDir != null) {GHFS_CACHE_DIR = cfg.cacheDir;}
@@ -14,6 +18,9 @@
     sessionVariables
     // lib.optionalAttrs (cfg.cacheDir == null && (config.xdg.enable or false)) {
       XDG_CACHE_HOME = config.xdg.cacheHome;
+    }
+    // lib.optionalAttrs (cfg.ghPackage != null && (config.xdg.enable or false)) {
+      XDG_CONFIG_HOME = config.xdg.configHome;
     };
   # Home Manager writes these values directly after Environment=. Quote
   # the whole assignment so spaces survive and escape systemd specifiers.
@@ -37,6 +44,11 @@ in {
 
     noRest = lib.mkEnableOption "Git metadata without any GitHub REST requests for the mount and shell";
 
+    ghPackage = lib.mkPackageOption pkgs "gh" {
+      nullable = true;
+      extraDescription = "Look up the GitHub login once at mount startup. Set to null to skip login discovery.";
+    };
+
     package = lib.mkOption {
       type = lib.types.package;
       description = "The ghfs package to use";
@@ -57,7 +69,7 @@ in {
           Wants = ["network-online.target"];
         };
         Service = {
-          ExecStart = "${cfg.package}/bin/ghfs mount";
+          ExecStart = "${launcher} mount";
           Restart = "on-failure";
           RestartSec = 5;
           Environment =
@@ -77,7 +89,7 @@ in {
         enable = true;
         config = {
           Label = "com.ghfs.daemon";
-          ProgramArguments = ["${cfg.package}/bin/ghfs" "mount"];
+          ProgramArguments = ["${launcher}" "mount"];
           RunAtLoad = true;
           KeepAlive = true;
           StandardOutPath = "${config.home.homeDirectory}/Library/Logs/ghfs.log";

@@ -5,6 +5,10 @@
   ...
 }: let
   cfg = config.services.ghfs;
+  launcher = import ./mount.nix {
+    inherit pkgs;
+    inherit (cfg) package ghPackage;
+  };
   variables =
     lib.optionalAttrs (cfg.mountPoint != null) {GHFS_MOUNT_POINT = cfg.mountPoint;}
     // lib.optionalAttrs (cfg.cacheDir != null) {GHFS_CACHE_DIR = cfg.cacheDir;}
@@ -33,6 +37,11 @@ in {
 
     noRest = lib.mkEnableOption "Git metadata without any GitHub REST requests for the mount";
 
+    ghPackage = lib.mkPackageOption pkgs "gh" {
+      nullable = true;
+      extraDescription = "Look up the GitHub login once at mount startup. Set to null to skip login discovery.";
+    };
+
     package = lib.mkOption {
       type = lib.types.package;
       description = "The ghfs package to use";
@@ -57,7 +66,7 @@ in {
         };
       serviceConfig = {
         User = cfg.user;
-        ExecStart = "${cfg.package}/bin/ghfs mount";
+        ExecStart = "${launcher} mount";
         Restart = "on-failure";
         RestartSec = 5;
       };

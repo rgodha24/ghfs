@@ -156,6 +156,9 @@ last and preserves any earlier timestamp recorded by a concurrent reader.
   Private paths hidden from the CDN can use a single bounded Git blob request.
   A large private range may require REST. Credentials come from `GH_TOKEN`
   or `GITHUB_TOKEN` and are sent only to the built-in GitHub endpoints.
+  The [Nix launcher](../nix/mount.nix) can populate `GH_TOKEN` once from
+  the mount owner's GitHub CLI login before starting the foreground process.
+  Neither the daemon nor the standalone executable spawns a credential helper.
   A cache stays readable by its owner when credentials change. Use separate
   cache directories for separate accounts.
 - libcurl never follows a redirect. For a permanent GitHub repository transfer,
@@ -351,6 +354,11 @@ copies are evicted, an old long
 handle can return `ESTALE`. Reopening the path obtains a new handle. Ref
 listings reuse chunks of sorted names in the same bounded table, keyed by a
 catalog generation so a rename invalidates old cookies.
+
+On termination, GHFS checks the loopback NFS source and filesystem ID before
+forcibly detaching its read-only mount. A normal unmount can block while
+launchd is waiting to restart the service.
+
 AUTH_UNIX accepts the mounting uid or root. A local
 process connecting directly can claim that uid. Treat other local users as
 part of the trust boundary for private repositories.

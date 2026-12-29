@@ -324,15 +324,14 @@ static int mount_loop(const char *target, uint16_t port) {
     sigaction(SIGTERM, &action, &old_term);
     int rc = run_mount(target, port);
     fsid_t mounted, current;
-    // mount_nfs can finish attaching just before it is interrupted. In that
-    // case accept only the local NFS source we requested. Retry a transient
-    // mount-table failure before deciding whether startup succeeded.
+    // mount_nfs can finish attaching just before it is interrupted. Accept
+    // only our loopback NFS source, including on the cancellation path.
     int cancelled = rc && ghfs_mount_stopped();
     int attached = 0;
     if (!rc || cancelled) {
         int found = -1;
         for (unsigned i = 0; i < 10; ++i) {
-            found = mount_id(target, &mounted, cancelled);
+            found = mount_id(target, &mounted, 1);
             if (found == 1 || (found == 0 && cancelled)) break;
             poll(NULL, 0, 50);
         }
@@ -340,15 +339,16 @@ static int mount_loop(const char *target, uint16_t port) {
         rc = attached || (cancelled && found == 0) ? 0 : EIO;
     }
     while (attached) {
-        int found = mount_id(target, &current, 0);
+        int found = mount_id(target, &current, 1);
         if (found == 0 || (found == 1 && memcmp(&current, &mounted, sizeof(current)))) break;
         if (found == 1 && ghfs_mount_stopped()) {
-            if (unmount(target, 0)) {
-                // A different instance may have mounted in the meantime.
-                found = mount_id(target, &current, 0);
-                if (found < 0) rc = EIO;
-                else if (found && !memcmp(&current, &mounted, sizeof(current)) &&
-                         unmount(target, MNT_FORCE)) rc = errno;
+            // A normal unmount can block past launchd's termination deadline
+            // on a busy NFS client, leaving the next service without a mount.
+            // We are stopping the server for this read-only filesystem.
+            if (unmount(target, MNT_FORCE)) {
+                int error = errno;
+                found = mount_id(target, &current, 1);
+                if (found < 0 || (found && !memcmp(&current, &mounted, sizeof(current)))) rc = error;
             }
             break;
         }
